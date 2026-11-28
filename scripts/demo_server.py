@@ -114,7 +114,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"error": {"message": message, "type": code, "code": code}}, status=status)
 
     def read_body(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return {}
         if length <= 0:
             return {}
         try:
@@ -186,7 +189,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         # Tool calling: answer with both tools so parallel calling is measurable.
-        if tools and tool_choice in ("required", "any"):
+        if tools and (tool_choice in ("required", "any", "auto") or isinstance(tool_choice, dict)):
             calls = []
             for index, tool in enumerate(tools):
                 name = tool.get("function", {}).get("name") if "function" in tool else tool.get("name")
@@ -302,6 +305,25 @@ class Handler(BaseHTTPRequestHandler):
     def handle_responses(self) -> None:
         body = self.read_body()
         model = newest_model(body.get("model", DEFAULT_MODEL))
+        requested_max = body.get("max_output_tokens")
+        if isinstance(requested_max, int) and requested_max > model["max_output_tokens"]:
+            self.send_error_json(
+                f"max_output_tokens: {requested_max} > {model['max_output_tokens']}, "
+                f"which is the maximum allowed number of output tokens for {model['id']}",
+                status=400,
+            )
+            return
+        if body.get("stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            self.wfile.write(f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': 'ok'})}\n\n".encode())
+            self.wfile.write(f"data: {json.dumps({'type': 'response.completed', 'response': {'status': 'completed', 'usage': {'input_tokens': 2, 'output_tokens': 1}}})}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            return
         text = "ok"
         self.send_json({
             "id": "resp_demo",

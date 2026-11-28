@@ -3,6 +3,35 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] — 2026-11-28
+
+### Fixed
+
+**Engine, networking & protocol adapters (`LLMProbeCore`)**
+
+- **Cancellation & HTTP lifecycle**: wired `ProbeEngine.cancel()` and `Task.isCancelled` through `RunState`, `withTaskCancellationHandler`, and `StreamController` (`continuation.onTermination`), immediately cancelling in-flight `URLSessionDataTask` and invalidating per-stream sessions. Removed the unused `streamingSession` and added `HTTPClient.deinit`.
+- **Token budget & context search**: eliminated double token charging between `callChat`/`streamChat` and `RunState.record`, enforced `tokenBudget` and cancellation inside `searchContextWindow`, and calibrated `TokenEstimator.filler` (`"word "`) to avoid ~3x underestimation.
+- **Protocol correctness**:
+  - Anthropic reasoning probes now use `maxOutputTokens: 1536` without `temperature: 0`; structured output probes read `emit_structured_result` tool calls; `versionedPath` strips trailing slashes before `/v1/messages`.
+  - OpenAI reasoning models (`o1`/`o3`/`o4`/`gpt-5`) omit `temperature: 0`, count `usage.reasoningTokens > 0`, and use `max_completion_tokens` in `limitQueryRequest`; Responses stream decoder maps `item_id` to tool call indices and uses `maxOutputTokens: 16` in context search.
+  - Gemini adapter removes destructive `replacingOccurrences` on thought text, strips `additionalProperties` from `responseSchema`, deep-merges `generationConfig`, fixes stream delta deduplication and per-call tool indices, and adapts `runEmbeddingsProbe` (`:embedContent`).
+  - `SSEDecoder` buffers split multi-byte UTF-8 sequences and cross-chunk `\r\n` boundaries, and `streamChat` calls `sse.flush()` and handles in-stream `error` events.
+  - `ErrorClassifier` parses `max_output_tokens`, range bounds (`between A and B`), single-digit suffixes (`1M`/`8k`), avoids false `.quotaExceeded` / `.serverError` matches on `thinking.budget_tokens` / `upstream`, and scrubs messages/snippets with `knownSecrets`.
+  - `ProbePlan.requestTimeout` is propagated to all requests; `EndpointResolver` throws `missingCredential` when a configured secret fails to resolve; `URLTools.join` preserves existing query parameters.
+  - Non-rejection errors (401/429/5xx/network) in tools, vision, structured output, and embeddings probes stay `.unknown` instead of `.unsupported`.
+
+**Security, storage & config discovery**
+
+- **Atomic `0600` state writes**: `EndpointStoreFile.save` creates staging files directly with `0o600` permissions in a `0o700` directory before atomic `rename`, and `loadWithStatus` backs up corrupt `state.json` files instead of silently overwriting them.
+- **Redaction**: fixed `sk-ant-` vs `sk-` rule ordering, added URL userinfo/query/unquoted/Basic-auth scrubbing and longest-first `knownSecrets` replacement, and applied scrubbing across CLI, Markdown export, and UI summaries.
+- **Parsers & readers**: fixed `MiniTOML` (`[[array_of_tables]]`, `\"`, multiline constructs, `128_000`), `MiniYAML` (`{k: v}` flow maps, colons in URLs/model tags, `''`), `MiniJSONC` (trailing comma before comments), `ProcessRunner` (concurrent pipe reads), `ProviderInference` (`groq`/`azure` before `openai`), `LocalServerScanner` (JSON validation and AirPlay `:5000` filtering), `CCSwitchReader` (`-readonly`, SQL `COALESCE`), and lazy `.environment(...)` preservation across discovery readers.
+
+**CLI & macOS App (`llmprobe` & `LLMProbeApp`)**
+
+- **CLI**: fixed `--id` option parsing, leading flags before subcommands, strict validation exit codes (`2`), `--no-local`/`--no-env` on `probe`, `probe --all` empty discovery handling, and `--save` upsert behavior.
+- **App state & cancellation**: added `activeRunToken`, `batchTask`, and `discoverTask` so cancelled or deleted endpoints cannot write back stale results; `runAll()` respects `enabled` and cancellation; `DiscoverySheet` supports `Esc` cancellation and disables empty imports; `EndpointEditor` fixes `.header`/`.query` defaults, `reset()`, URL/credential validation, and stale report invalidation.
+- **UI, localization & scripts**: localized menus, Settings window title, context source labels, and sidebar group headers; fixed `StatCard` adaptive layout, unit spacing, empty speed-chart placeholder, dark-mode `ViewRenderer` output, `AppDelegate` Dock reopen behavior, and `51/51` offline self-tests.
+
 ## [0.2.0] — 2026-10-04
 
 ### Added
@@ -91,5 +120,6 @@ First public release. macOS is the only platform that has actually been built an
 - Automatic configuration detection for some agent tools—especially MiniMax Code, ZCode and Trae Agent—is unverified across versions and provided for reference only.
 - Azure OpenAI needs a deployment-specific URL and is entered manually.
 
+[0.2.1]: https://github.com/Lucas-Qh-Lai/llm-probe/releases/tag/v0.2.1
 [0.2.0]: https://github.com/Lucas-Qh-Lai/llm-probe/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Lucas-Qh-Lai/llm-probe/releases/tag/v0.1.0

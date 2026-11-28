@@ -4,6 +4,7 @@ import LLMProbeCore
 struct DiscoverySheet: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @State private var didImport = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -33,6 +34,11 @@ struct DiscoverySheet: View {
             footer
         }
         .frame(width: 760, height: 620)
+        .onDisappear {
+            if !didImport {
+                model.cancelDiscovery()
+            }
+        }
     }
 
     private var header: some View {
@@ -87,7 +93,7 @@ struct DiscoverySheet: View {
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                 if let message = source.message {
-                                    Text(message)
+                                    Text(Redactor.scrub(message))
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
@@ -100,37 +106,44 @@ struct DiscoverySheet: View {
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(L10n.t("将导入的端点（\(result.endpoints.count)）", "Endpoints to import (\(result.endpoints.count))"))
+                    Text(L10n.t("发现的端点（\(result.endpoints.count)）", "Endpoints discovered (\(result.endpoints.count))"))
                         .font(.subheadline.weight(.semibold))
-                    ForEach(result.endpoints) { endpoint in
-                        HStack(spacing: 10) {
-                            Image(systemName: "cube")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(endpoint.name).font(.caption.weight(.medium)).lineLimit(1)
-                                Text("\(endpoint.model) · \(endpoint.baseURL)")
-                                    .font(.system(size: 10, design: .monospaced))
+                    if result.endpoints.isEmpty {
+                        Text(L10n.t("没有发现可导入的端点。", "No importable endpoints were found."))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 6)
+                    } else {
+                        ForEach(result.endpoints) { endpoint in
+                            HStack(spacing: 10) {
+                                Image(systemName: "cube")
+                                    .font(.caption2)
                                     .foregroundStyle(.tertiary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                            Spacer(minLength: 0)
-                            Text(endpoint.wireAPI.localizedShortName)
-                                .font(.system(size: 9, weight: .semibold))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(.quaternary, in: Capsule())
-                            if endpoint.tags.contains("active") {
-                                Text(L10n.t("当前使用", "In use"))
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(endpoint.name).font(.caption.weight(.medium)).lineLimit(1)
+                                    Text("\(endpoint.model) · \(Redactor.scrubURL(endpoint.baseURL))")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.tertiary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer(minLength: 0)
+                                Text(endpoint.wireAPI.localizedShortName)
                                     .font(.system(size: 9, weight: .semibold))
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1)
-                                    .background(Color.green.opacity(0.16), in: Capsule())
-                                    .foregroundStyle(.green)
+                                    .background(.quaternary, in: Capsule())
+                                if endpoint.tags.contains("active") {
+                                    Text(L10n.t("当前使用", "In use"))
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.green.opacity(0.16), in: Capsule())
+                                        .foregroundStyle(.green)
+                                }
                             }
+                            .padding(.vertical, 3)
                         }
-                        .padding(.vertical, 3)
                     }
                 }
             }
@@ -138,10 +151,6 @@ struct DiscoverySheet: View {
         }
     }
 
-    /// The one primary action: discovery only reads, so nothing reaches the
-    /// endpoint list until this is pressed. Cancel and Scan again stay in the
-    /// ordinary (grey) button style so the blue button is the only obvious
-    /// place to click.
     private var footer: some View {
         HStack(spacing: 8) {
             Toggle(L10n.t("同时扫描本地模型服务", "Also scan local model servers"), isOn: $model.includeLocalServers)
@@ -149,10 +158,10 @@ struct DiscoverySheet: View {
                 .controlSize(.small)
             Spacer()
             Button(hasPendingImport ? L10n.t("取消", "Cancel") : L10n.t("关闭", "Close")) {
-                // Cancelling drops the pending result without touching the list.
                 model.cancelDiscovery()
                 dismiss()
             }
+            .keyboardShortcut(.cancelAction)
             Button {
                 Task { await model.discover() }
             } label: {
@@ -160,6 +169,7 @@ struct DiscoverySheet: View {
             }
             .disabled(model.isDiscovering)
             Button {
+                didImport = true
                 model.importDiscovered()
                 dismiss()
             } label: {
@@ -172,7 +182,7 @@ struct DiscoverySheet: View {
         .padding(14)
     }
 
-    private var hasPendingImport: Bool { model.discovery != nil }
+    private var hasPendingImport: Bool { !(model.discovery?.endpoints.isEmpty ?? true) }
 
     private var importTitle: String {
         let count = model.pendingDiscoveryCount

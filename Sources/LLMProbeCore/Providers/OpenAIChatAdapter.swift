@@ -43,10 +43,12 @@ public struct OpenAIChatAdapter: ProviderAdapter {
         }
         for (key, value) in request.extraBody { body[key] = value }
 
+        var headers = resolved.headers
+        headers["Accept"] = request.stream ? "text/event-stream" : "application/json"
         return HTTPRequestSpec(
             url: url,
             method: "POST",
-            headers: resolved.headers,
+            headers: headers,
             body: try JSONBody.data(body),
             timeout: 90
         )
@@ -146,7 +148,7 @@ public struct OpenAIChatAdapter: ProviderAdapter {
         let body: [String: Any] = [
             "model": resolved.model,
             "messages": [["role": "user", "content": "hi"]],
-            "max_tokens": 9_999_999_999,
+            OpenAICompatible.maxTokensField(model: resolved.model): 2_000_000_000,
             "stream": true,
         ]
         return HTTPRequestSpec(

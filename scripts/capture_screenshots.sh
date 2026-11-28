@@ -62,7 +62,9 @@ WINDOW_TOOL="$(mktemp -d "${TMPDIR:-/tmp}/llmprobe-tools.XXXXXX")/window_id"
 DEMO_SERVER_PID=""
 
 quit_app() {
-  osascript -e 'tell application "LLMProbe" to quit' >/dev/null 2>&1 || true
+  if pgrep -f "$APP_PROCESS" >/dev/null 2>&1; then
+    osascript -e 'tell application "LLMProbe" to quit' >/dev/null 2>&1 || true
+  fi
   for _ in $(seq 1 10); do
     pgrep -f "$APP_PROCESS" >/dev/null 2>&1 || break
     sleep 1

@@ -23,7 +23,7 @@ struct ContentView: View {
                 .environmentObject(model)
         }
         .sheet(isPresented: $model.showEditor) {
-            EndpointEditor(endpoint: model.editorTarget ?? ProbeEndpoint(name: L10n.t("新端点", "New endpoint"), baseURL: "", model: ""))
+            EndpointEditor(endpoint: model.editorTarget ?? ProbeEndpoint(name: "", baseURL: "", model: ""))
                 .environmentObject(model)
         }
         .overlay(alignment: .top) {
@@ -31,17 +31,17 @@ struct ContentView: View {
                 BannerView(banner: banner)
                     .padding(.top, 8)
                     .transition(.move(edge: .top).combined(with: .opacity))
-                    .task {
+                    .task(id: banner.id) {
                         try? await Task.sleep(nanoseconds: 4_000_000_000)
-                        withAnimation { model.banner = nil }
+                        if !Task.isCancelled {
+                            withAnimation { model.banner = nil }
+                        }
                     }
             }
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.8), value: model.banner?.id)
         .task {
-            // `--show-settings` exists for the documentation screenshot
-            // pipeline: relying on a simulated ⌘, keystroke needs Accessibility
-            // permission, which a fresh machine will not have granted.
+            // `--show-settings` exists for the documentation screenshot pipeline.
             guard LaunchOptions.shared.showSettings else { return }
             try? await Task.sleep(nanoseconds: 900_000_000)
             SettingsWindowController.shared.show()
@@ -53,11 +53,6 @@ struct EmptyStateView: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        // A linear layout instead of `ContentUnavailableView` + a bottom
-        // overlay: the previous version pinned the support note on top of the
-        // action buttons whenever the window was shorter than the ideal size,
-        // so the two drew over each other. Everything below is in one stack,
-        // which cannot overlap no matter how tall the window is.
         VStack(spacing: 0) {
             Spacer(minLength: 24)
 
@@ -90,13 +85,14 @@ struct EmptyStateView: View {
                         Label(L10n.t("自动探测配置", "Auto-discover config"), systemImage: "sparkle.magnifyingglass")
                     }
                     .buttonStyle(.borderedProminent)
-                    .keyboardShortcut("d", modifiers: [.command, .shift])
+                    .help(L10n.t("读取本地 Agent 配置 (⌘⇧D)", "Read local agent configs (⌘⇧D)"))
 
                     Button {
                         model.beginAdd()
                     } label: {
                         Label(L10n.t("手动添加", "Add manually"), systemImage: "plus")
                     }
+                    .help(L10n.t("手动配置一个上游端点 (⌘N)", "Configure an upstream endpoint manually (⌘N)"))
                 }
                 .controlSize(.large)
                 .padding(.top, 6)
@@ -143,5 +139,6 @@ struct BannerView: View {
                 .strokeBorder(.separator, lineWidth: 0.5)
         )
         .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+        .accessibilityElement(children: .combine)
     }
 }

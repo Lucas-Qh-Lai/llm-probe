@@ -34,7 +34,10 @@ public struct OllamaAdapter: ProviderAdapter {
     }
 
     public func modelsRequest(resolved: ResolvedEndpoint) -> HTTPRequestSpec? {
-        let url = URLTools.join(base: nativeBase(resolved.baseURL), path: "/api/tags")
+        let url = URLTools.applying(
+            queryItems: resolved.queryItems,
+            to: URLTools.join(base: nativeBase(resolved.baseURL), path: "/api/tags")
+        )
         return HTTPRequestSpec(url: url, method: "GET", headers: resolved.headers, body: nil, timeout: 30)
     }
 
@@ -53,7 +56,9 @@ public struct OllamaAdapter: ProviderAdapter {
                 displayName: details?["family"] as? String,
                 contextWindow: nil,
                 maxOutputTokens: nil,
-                capabilities: [.chat: .supported, .streaming: .supported],
+                capabilities: name.lowercased().contains("embed")
+                    ? [.embeddings: .supported]
+                    : [:],
                 supportedMethods: [],
                 raw: raw
             )

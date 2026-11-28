@@ -64,6 +64,11 @@ enum AgentConfigExtractor {
                             }
                         }
                     }
+                    // Also handle flat single-provider mapping under `"provider": { "baseUrl": ..., "model": ... }`.
+                    if stringValue(group["baseUrl"]) != nil || stringValue(group["baseURL"]) != nil || stringValue(group["base_url"]) != nil {
+                        let id = stringValue(group["id"]) ?? stringValue(group["name"]) ?? key
+                        records.append(ProviderRecord(id: id, data: group, protocolHint: nil, groupKey: key))
+                    }
                 } else if let list = child as? [Any] {
                     for item in list {
                         guard let provider = item as? [String: Any] else { continue }
@@ -78,7 +83,9 @@ enum AgentConfigExtractor {
         visit(root)
         var seen = Set<String>()
         return records.filter { record in
-            let key = record.groupKey + "|" + record.id + "|" + (stringValue(record.data["baseUrl"]) ?? stringValue(record.data["baseURL"]) ?? stringValue(record.data["base_url"]) ?? "")
+            let base = stringValue(record.data["baseUrl"]) ?? stringValue(record.data["baseURL"]) ?? stringValue(record.data["base_url"]) ?? ""
+            let model = stringValue(record.data["model"]) ?? stringValue(record.data["model_id"]) ?? ""
+            let key = record.groupKey + "|" + record.id + "|" + base + "|" + model
             return seen.insert(key).inserted
         }
     }
@@ -99,9 +106,11 @@ enum AgentConfigExtractor {
             ?? stringValue(record.data["type"])
             ?? record.protocolHint
         let explicitProvider = stringValue(record.data["provider"])
+        let genericIDs: Set<String> = ["custom", "default", "provider", "providers", "modelproviders", "model_providers", "custom_providers"]
+        let recordHint = genericIDs.contains(record.id.lowercased()) ? "" : record.id
         let providerIdentifier = rawBase == nil
-            ? (explicitProvider ?? record.protocolHint ?? record.groupKey)
-            : (explicitProvider ?? "")
+            ? (explicitProvider ?? record.protocolHint ?? (recordHint.isEmpty ? record.groupKey : recordHint))
+            : (explicitProvider ?? recordHint)
         let provider = ProviderInference.kind(from: providerIdentifier + " " + (rawBase ?? ""), baseURL: rawBase)
         guard let baseURL = rawBase ?? provider.defaultBaseURL, !baseURL.isEmpty else { return nil }
 
@@ -178,7 +187,7 @@ enum AgentConfigExtractor {
                 }
             }
         } else if let map = data["models"] as? [String: Any] {
-            for (key, value) in map {
+            for (key, value) in map.sorted(by: { $0.key < $1.key }) {
                 if let dictionary = value as? [String: Any] {
                     result.append(stringValue(dictionary["id"]) ?? stringValue(dictionary["model"]) ?? key)
                 } else {
@@ -221,6 +230,7 @@ enum AgentConfigExtractor {
             ?? stringValue(data["key_env"])
             ?? stringValue(data["apiKeyEnvKey"]) {
             if let configEnv = (root["env"] as? [String: Any])?[envName], let value = stringValue(configEnv) {
+                if let ref = environmentReference(value) { return .environment(ref) }
                 return .inline(value)
             }
             return .environment(envName)
@@ -232,8 +242,11 @@ enum AgentConfigExtractor {
             return .inline(raw)
         }
         for name in fallbackEnvironmentNames {
-            if let value = stringValue((root["env"] as? [String: Any])?[name]) { return .inline(value) }
-            if let value = environment[name], !value.isEmpty { return .inline(value) }
+            if let value = stringValue((root["env"] as? [String: Any])?[name]) {
+                if let ref = environmentReference(value) { return .environment(ref) }
+                return .inline(value)
+            }
+            if let value = environment[name], !value.isEmpty { return .environment(name) }
         }
         return .none
     }

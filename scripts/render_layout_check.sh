@@ -41,7 +41,9 @@ render() {
   local name="$1" size="$2" file="$OUT/$1.png"
   echo "==> Rendering $name at $size"
   [ -e "$file" ] && find "$file" -delete
-  "$BIN" --state-dir "$STATE" --language zh --appearance light \
+  local lang="${LLM_PROBE_RENDER_LANGUAGE:-zh}"
+  local appearance="${LLM_PROBE_RENDER_APPEARANCE:-light}"
+  "$BIN" --state-dir "$STATE" --language "$lang" --appearance "$appearance" \
     --render-view "$name" --render-to "$file" --render-size "$size"
   local width
   width="$(sips -g pixelWidth "$file" | awk '/pixelWidth/ {print $2}')"

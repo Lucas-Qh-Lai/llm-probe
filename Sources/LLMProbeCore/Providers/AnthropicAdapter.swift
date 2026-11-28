@@ -10,7 +10,9 @@ public struct AnthropicAdapter: ProviderAdapter {
     /// Anthropic clients append `/v1/messages` to `ANTHROPIC_BASE_URL`, so a base
     /// like `http://127.0.0.1:3050` must still resolve to `/v1/messages`.
     private func versionedPath(_ base: URL, _ suffix: String) -> URL {
-        let path = base.path.hasSuffix("/v1") ? suffix : "/v1" + suffix
+        var basePath = base.path
+        while basePath.hasSuffix("/") { basePath.removeLast() }
+        let path = basePath.hasSuffix("/v1") ? suffix : "/v1" + suffix
         return URLTools.join(base: base, path: path)
     }
 
@@ -144,7 +146,7 @@ public struct AnthropicAdapter: ProviderAdapter {
         let url = URLTools.applying(queryItems: resolved.queryItems, to: versionedPath(resolved.baseURL, "/messages"))
         let body: [String: Any] = [
             "model": resolved.model,
-            "max_tokens": 9_999_999_999,
+            "max_tokens": 2_000_000_000,
             "messages": [["role": "user", "content": "hi"]],
             "stream": true,
         ]
@@ -214,6 +216,12 @@ final class AnthropicStreamDecoder: ProviderStreamDecoder {
             usage = UsageReport(inputTokens: inputTokens, outputTokens: outputTokens, cachedInputTokens: cachedTokens)
             events.append(.usage(usage))
             events.append(.completed(finishReason: stopReason))
+        case "error":
+            if let error = JSONBody.errorPayload(object) {
+                events.append(.error(AdapterError.describe(error)))
+            } else {
+                events.append(.error(AdapterError.describe(object)))
+            }
         default:
             break
         }

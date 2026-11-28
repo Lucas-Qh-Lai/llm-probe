@@ -1,7 +1,7 @@
 import Foundation
 
 /// Parses the indentation-based YAML subset used by agent config files:
-/// mappings, sequences, quoted/plain scalars and inline arrays/maps.
+/// mappings, sequences, quoted/plain scalars and flow arrays/maps.
 ///
 /// It deliberately does not implement anchors, aliases, multi-line scalars or
 /// tags. Those constructs are ignored rather than guessed at.
@@ -91,7 +91,7 @@ public enum MiniYAML {
         var result: [Any] = []
         while index < lines.count {
             let line = lines[index]
-            if line.indent != indent || !(line.content.hasPrefix("- ") || line.content == "-") { break }
+            if line.indent != indent || !isSequenceLine(line.content) { break }
             let rest = line.content == "-" ? "" : String(line.content.dropFirst(2)).trimmingCharacters(in: .whitespaces)
             index += 1
 
@@ -116,7 +116,9 @@ public enum MiniYAML {
                 } else {
                     item[firstKey] = parseScalar(firstValue)
                 }
-                if index < lines.count, lines[index].indent > indent, !lines[index].content.hasPrefix("- ") {
+                if index < lines.count,
+                   lines[index].indent > indent,
+                   !isSequenceLine(lines[index].content) {
                     let continuationIndent = lines[index].indent
                     let continuation = parseMapping(lines, index: &index, indent: continuationIndent)
                     item.merge(continuation) { _, new in new }
@@ -131,9 +133,19 @@ public enum MiniYAML {
 
     static func parseScalar(_ raw: String) -> Any {
         let value = raw.trimmingCharacters(in: .whitespaces)
-        if value.hasPrefix("[") || value.hasPrefix("{") { return MiniTOML.parseValue(value) }
-        if value.hasPrefix("\"") || value.hasPrefix("'") { return MiniTOML.parseValue(value) }
-        switch value {
+        if value.hasPrefix("["), value.hasSuffix("]") {
+            return parseFlowSequence(value)
+        }
+        if value.hasPrefix("{"), value.hasSuffix("}") {
+            return parseFlowMapping(value)
+        }
+        if value.hasPrefix("\""), value.hasSuffix("\"") {
+            return MiniTOML.parseValue(value)
+        }
+        if value.hasPrefix("'"), value.hasSuffix("'") {
+            return parseSingleQuotedYAML(value)
+        }
+        switch value.lowercased() {
         case "true": return true
         case "false": return false
         case "null", "~": return NSNull()
@@ -144,31 +156,115 @@ public enum MiniYAML {
         return value
     }
 
-    private static func stripComment(_ raw: String) -> String {
-        let characters = Array(raw)
-        var inString = false
+    private static func parseSingleQuotedYAML(_ value: String) -> String {
+        guard value.count >= 2 else { return value }
+        let inner = String(value.dropFirst().dropLast())
+        return inner.replacingOccurrences(of: "''", with: "'")
+    }
+
+    private static func parseFlowSequence(_ value: String) -> [Any] {
+        let inner = String(value.dropFirst().dropLast())
+        return splitFlowItems(inner, separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .map { parseScalar($0) }
+    }
+
+    private static func parseFlowMapping(_ value: String) -> [String: Any] {
+        let inner = String(value.dropFirst().dropLast())
+        var result: [String: Any] = [:]
+        for entry in splitFlowItems(inner, separator: ",") {
+            guard let colon = splitColon(entry) else { continue }
+            let key = unquote(String(entry[entry.startIndex..<colon]).trimmingCharacters(in: .whitespacesAndNewlines))
+            let rawVal = String(entry[entry.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { continue }
+            result[key] = rawVal.isEmpty ? NSNull() : parseScalar(rawVal)
+        }
+        return result
+    }
+
+    private static func splitFlowItems(_ text: String, separator: Character) -> [String] {
+        var parts: [String] = []
+        var current = ""
+        var depth = 0
         var quote: Character?
         var escaped = false
-        for (index, character) in characters.enumerated() {
-            if inString {
-                if escaped {
-                    escaped = false
-                } else if character == "\\" {
-                    escaped = true
-                } else if character == quote {
-                    inString = false
-                    quote = nil
+        let chars = Array(text)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if let q = quote {
+                current.append(ch)
+                if q == "\"" {
+                    if escaped { escaped = false }
+                    else if ch == "\\" { escaped = true }
+                    else if ch == "\"" { quote = nil }
+                } else if q == "'" {
+                    if ch == "'" {
+                        if i + 1 < chars.count, chars[i + 1] == "'" {
+                            current.append("'")
+                            i += 1
+                        } else {
+                            quote = nil
+                        }
+                    }
                 }
+                i += 1
+                continue
+            }
+            if ch == "\"" || ch == "'" { quote = ch }
+            else if ch == "[" || ch == "{" { depth += 1 }
+            else if ch == "]" || ch == "}" { depth = max(0, depth - 1) }
+            else if ch == separator && depth == 0 {
+                parts.append(current)
+                current = ""
+                i += 1
+                continue
+            }
+            current.append(ch)
+            i += 1
+        }
+        if !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parts.append(current) }
+        return parts
+    }
+
+    private static func stripComment(_ raw: String) -> String {
+        let characters = Array(raw)
+        var quote: Character?
+        var escaped = false
+        var i = 0
+        while i < characters.count {
+            let character = characters[i]
+            if let q = quote {
+                if q == "\"" {
+                    if escaped {
+                        escaped = false
+                    } else if character == "\\" {
+                        escaped = true
+                    } else if character == "\"" {
+                        quote = nil
+                    }
+                } else if q == "'" {
+                    if character == "'" {
+                        if i + 1 < characters.count, characters[i + 1] == "'" {
+                            i += 1
+                        } else {
+                            quote = nil
+                        }
+                    }
+                }
+                i += 1
                 continue
             }
             if character == "\"" || character == "'" {
-                inString = true
                 quote = character
+                i += 1
                 continue
             }
-            if character == "#", index == 0 || characters[index - 1].isWhitespace {
-                return String(raw.prefix(index))
+            if character == "#", i == 0 || characters[i - 1].isWhitespace {
+                return String(raw.prefix(i))
             }
+            i += 1
         }
         return raw
     }
@@ -176,39 +272,58 @@ public enum MiniYAML {
     private static func splitColon(_ text: String) -> String.Index? {
         let characters = Array(text)
         var depth = 0
-        var inString = false
         var quote: Character?
         var escaped = false
-        for (offset, character) in characters.enumerated() {
-            if inString {
-                if escaped {
-                    escaped = false
-                } else if character == "\\" {
-                    escaped = true
-                } else if character == quote {
-                    inString = false
-                    quote = nil
+        var offset = 0
+        while offset < characters.count {
+            let character = characters[offset]
+            if let q = quote {
+                if q == "\"" {
+                    if escaped {
+                        escaped = false
+                    } else if character == "\\" {
+                        escaped = true
+                    } else if character == "\"" {
+                        quote = nil
+                    }
+                } else if q == "'" {
+                    if character == "'" {
+                        if offset + 1 < characters.count, characters[offset + 1] == "'" {
+                            offset += 1
+                        } else {
+                            quote = nil
+                        }
+                    }
                 }
+                offset += 1
                 continue
             }
             if character == "\"" || character == "'" {
-                inString = true
                 quote = character
             } else if character == "[" || character == "{" {
                 depth += 1
             } else if character == "]" || character == "}" {
-                depth -= 1
+                depth = max(0, depth - 1)
             } else if character == ":", depth == 0 {
-                return text.index(text.startIndex, offsetBy: offset)
+                // YAML plain mapping indicator requires `:` at EOL or followed by whitespace,
+                // so `https://...` or `ollama/qwen3:8b` in sequences is kept as a scalar string.
+                let nextIsSpaceOrEnd = (offset + 1 == characters.count) || characters[offset + 1].isWhitespace
+                if nextIsSpaceOrEnd {
+                    return text.index(text.startIndex, offsetBy: offset)
+                }
             }
+            offset += 1
         }
         return nil
     }
 
     private static func unquote(_ value: String) -> String {
-        guard value.count >= 2,
-              (value.hasPrefix("\"") && value.hasSuffix("\"")) ||
-              (value.hasPrefix("'") && value.hasSuffix("'")) else { return value }
-        return String(value.dropFirst().dropLast())
+        if value.count >= 2, value.hasPrefix("\""), value.hasSuffix("\"") {
+            return String(value.dropFirst().dropLast())
+        }
+        if value.count >= 2, value.hasPrefix("'"), value.hasSuffix("'") {
+            return parseSingleQuotedYAML(value)
+        }
+        return value
     }
 }

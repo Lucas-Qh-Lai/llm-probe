@@ -54,7 +54,9 @@ public struct OpenAIResponsesAdapter: ProviderAdapter {
         }
         for (key, value) in request.extraBody { body[key] = value }
 
-        return HTTPRequestSpec(url: url, method: "POST", headers: resolved.headers, body: try JSONBody.data(body), timeout: 90)
+        var headers = resolved.headers
+        headers["Accept"] = request.stream ? "text/event-stream" : "application/json"
+        return HTTPRequestSpec(url: url, method: "POST", headers: headers, body: try JSONBody.data(body), timeout: 90)
     }
 
     public func decodeChat(_ payload: HTTPResponsePayload) throws -> ChatResponse {
@@ -124,7 +126,7 @@ public struct OpenAIResponsesAdapter: ProviderAdapter {
         let body: [String: Any] = [
             "model": resolved.model,
             "input": "hi",
-            "max_output_tokens": 9_999_999_999,
+            "max_output_tokens": 2_000_000_000,
             "stream": true,
         ]
         return HTTPRequestSpec(url: url, method: "POST", headers: resolved.headers, body: try? JSONBody.data(body), timeout: 20)

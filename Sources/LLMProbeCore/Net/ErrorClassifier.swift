@@ -20,11 +20,17 @@ public enum ErrorClassifier {
         public var extractedLimitKind: LimitKind?
     }
 
-    public static func classify(status: Int, body: Data, headers: [String: String] = [:]) -> Classified {
+    public static func classify(
+        status: Int,
+        body: Data,
+        headers: [String: String] = [:],
+        knownSecrets: [String] = []
+    ) -> Classified {
         let text = String(data: body, encoding: .utf8) ?? ""
         let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
         let (message, code, type) = extractError(json: json, fallback: text)
-        let rawSnippet = text.isEmpty ? nil : String(text.prefix(1200))
+        let scrubbedMessage = Redactor.scrub(message, knownSecrets: knownSecrets)
+        let rawSnippet: String? = text.isEmpty ? nil : Redactor.scrub(String(text.prefix(1200)), knownSecrets: knownSecrets)
 
         var category: ProbeFailure.Category
         switch status {
@@ -41,7 +47,7 @@ public enum ErrorClassifier {
         default: category = status >= 400 ? .invalidRequest : .unknown
         }
 
-        let lowered = (message + " " + (type ?? "") + " " + (code ?? "")).lowercased()
+        let lowered = (scrubbedMessage + " " + (type ?? "") + " " + (code ?? "")).lowercased()
         var extractedLimit: Int?
         var limitKind: LimitKind?
         var isValidationOnly = false
@@ -60,20 +66,26 @@ public enum ErrorClassifier {
             }
         }
 
-        if containsAny(lowered, ["max_tokens", "max output tokens", "maximum output", "max_completion_tokens",
-                                 "output token limit", "maxoutputtokens"]) {
-            if let limit = extractLimit(from: lowered, keywords: ["max_tokens", "max output tokens", "maximum output",
+        if containsAny(lowered, ["max_tokens", "max_output_tokens", "max output tokens", "maximum output",
+                                 "max_completion_tokens", "output token limit", "maxoutputtokens"]) {
+            if limitKind == nil,
+               let limit = extractLimit(from: lowered, keywords: ["max_output_tokens", "max_tokens",
+                                                                  "max output tokens", "maximum output",
                                                                   "max_completion_tokens", "output token limit",
                                                                   "maxoutputtokens", "maximum tokens"]) {
                 extractedLimit = limit
                 limitKind = .maxOutputTokens
             }
             isValidationOnly = status == 400 || status == 422
-            if category == .invalidRequest { category = .invalidRequest }
         }
 
-        if containsAny(lowered, ["budget", "insufficient", "balance", "quota", "credit", "arrears", "欠费"]) {
-            category = .quotaExceeded
+        if containsAny(lowered, ["insufficient_quota", "insufficient quota", "insufficient balance",
+                                 "insufficient funds", "insufficient credits", "quota exceeded",
+                                 "billing", "balance", "arrears", "欠费", "budget exceeded",
+                                 "budget exhausted", "token budget"]) {
+            if status == 402 || status == 403 || status == 429 || !isValidationOnly {
+                category = .quotaExceeded
+            }
         }
         if containsAny(lowered, ["unsupported", "not supported", "does not support", "unknown field",
                                  "unrecognized", "invalid schema", "not implemented"]) {
@@ -87,12 +99,13 @@ public enum ErrorClassifier {
             category = .rateLimited
         }
         if containsAny(lowered, ["internal server error", "server error", "service unavailable", "bad gateway",
-                                 "upstream", "temporarily unavailable", "overloaded_error"]) {
+                                 "upstream error", "upstream timeout", "upstream unavailable",
+                                 "temporarily unavailable", "overloaded_error"]) {
             if category == .invalidRequest { category = .serverError }
         }
 
         let retryAfter = headers.first { $0.key.caseInsensitiveCompare("retry-after") == .orderedSame }?.value
-        var fullMessage = message
+        var fullMessage = scrubbedMessage
         if let retryAfter, !fullMessage.isEmpty {
             fullMessage += " (retry-after: \(retryAfter)s)"
         }
@@ -113,13 +126,7 @@ public enum ErrorClassifier {
     /// Extracts a limit from messages such as
     /// "max_tokens: 999999 > 65536, which is the maximum allowed" or
     /// "max_tokens is too large: 999999. This model supports at most 8192
-    /// completion tokens".
-    ///
-    /// Upstreams quote the *rejected* value first and the real limit second, so
-    /// the first number in the message is usually the wrong answer. The
-    /// extraction therefore prefers a number that follows an explicit limit
-    /// marker, and otherwise falls back to the smallest number in the message,
-    /// which is the limit whenever the rejected value is larger than it.
+    /// completion tokens" or "must be between 1 and 8192".
     public static func extractLimit(from text: String, keywords: [String]) -> Int? {
         let lowered = text.lowercased()
         for keyword in keywords {
@@ -128,29 +135,54 @@ public enum ErrorClassifier {
             let candidates = numbers(in: tail)
             guard !candidates.isEmpty else { continue }
 
+            // 0. Range phrases (`between 1 and 8192`, `from 1 to 16384`): take the upper bound.
+            if let rangeUpper = extractRangeUpperBound(in: tail), rangeUpper >= 256 {
+                return rangeUpper
+            }
+
             // 1. An explicit limit marker: "> 65536", "at most 8192", ...
             let markers = [">", "at most", "up to", "maximum", "max allowed", "must be", "limit is", "allowed", "supports"]
             for marker in markers {
                 guard let markerRange = tail.range(of: marker) else { continue }
                 let after = String(tail[markerRange.upperBound...])
-                if let value = numbers(in: after).first?.value, value >= 256 { return value }
+                if let rangeUpper = extractRangeUpperBound(in: after), rangeUpper >= 256 { return rangeUpper }
+                if let value = numbers(in: after).first(where: { $0.value >= 256 })?.value { return value }
             }
 
             // 2. The rejected value is normally larger than the limit.
             let values = candidates.map(\.value)
-            if values.count > 1, let smallest = values.min(), let first = values.first,
+            if values.count > 1, let smallest = values.min(by: <), let first = values.first,
                smallest >= 256, smallest != first {
                 return smallest
             }
             if let first = values.first, first >= 256 { return first }
         }
-        // Suffix form: "128k", "1M", "200000 tokens".
-        let suffixed = matches(pattern: #"([0-9]{2,4})\s*([kKmM])\b"#, in: text)
+        // Suffix form: "128k", "8k", "1M", "200000 tokens".
+        let suffixed = matches(pattern: #"([0-9]{1,4})\s*([kKmM])\b"#, in: text)
         if let first = suffixed.first {
             let digits = first.filter { $0.isNumber }
             let suffix = first.lowercased().suffix(1)
             if let base = Int(digits) {
                 return suffix == "k" ? base * 1000 : base * 1_000_000
+            }
+        }
+        return nil
+    }
+
+    private static func extractRangeUpperBound(in text: String) -> Int? {
+        let patterns = [
+            #"between\s+[0-9][0-9,_]*\s+and\s+([0-9][0-9,_]*)"#,
+            #"from\s+[0-9][0-9,_]*\s+to\s+([0-9][0-9,_]*)"#,
+            #"\[\s*[0-9][0-9,_]*\s*,\s*([0-9][0-9,_]*)\s*\]"#,
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
+            let full = NSRange(text.startIndex..<text.endIndex, in: text)
+            if let match = regex.firstMatch(in: text, options: [], range: full),
+               match.numberOfRanges > 1,
+               let range = Range(match.range(at: 1), in: text) {
+                let cleaned = text[range].replacingOccurrences(of: ",", with: "").replacingOccurrences(of: "_", with: "")
+                if let value = Int(cleaned) { return value }
             }
         }
         return nil
@@ -178,31 +210,28 @@ public enum ErrorClassifier {
                 if !message.isEmpty { return (message, code, type) }
             }
             if let error = json["error"] as? String {
-                return (error, json["code"] as? String, nil)
+                return (error, json["code"] as? String, json["type"] as? String)
+            }
+            if let detail = json["detail"] as? String {
+                return (detail, json["code"] as? String, json["type"] as? String)
             }
             if let message = json["message"] as? String {
-                return (message, json["code"].map { "\($0)" }, json["type"] as? String)
-            }
-            if let error = json["error"] as? [String: Any], let status = error["status"] as? String {
-                return ((error["message"] as? String) ?? status, status, nil)
+                return (message, json["code"] as? String, json["type"] as? String)
             }
         }
-        if !fallback.isEmpty {
-            return (String(fallback.prefix(400)), nil, nil)
-        }
-        return ("", nil, nil)
+        let collapsed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (String(collapsed.prefix(400)), nil, nil)
     }
 
-    private static func containsAny(_ haystack: String, _ needles: [String]) -> Bool {
-        needles.contains { haystack.contains($0) }
+    private static func containsAny(_ text: String, _ needles: [String]) -> Bool {
+        needles.contains { text.contains($0) }
     }
 
     private static func matches(pattern: String, in text: String) -> [String] {
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return regex.matches(in: text, options: [], range: range).compactMap { match in
-            guard let matchRange = Range(match.range, in: text) else { return nil }
-            return String(text[matchRange])
+        let full = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.matches(in: text, options: [], range: full).compactMap {
+            Range($0.range, in: text).map { String(text[$0]) }
         }
     }
 }

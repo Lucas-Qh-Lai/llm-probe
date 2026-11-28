@@ -44,8 +44,10 @@ public enum Capability: String, Codable, CaseIterable, Sendable, Identifiable {
     public var modalityBucket: ModalityBucket? {
         switch self {
         case .chat, .streaming, .tools, .parallelTools, .structuredOutput, .jsonMode,
-             .reasoning, .promptCaching, .systemPrompt, .seed, .logprobs, .embeddings:
+             .reasoning, .promptCaching, .systemPrompt, .seed, .logprobs:
             return .text
+        case .embeddings:
+            return .embedding
         case .vision:
             return .image
         case .audioInput:

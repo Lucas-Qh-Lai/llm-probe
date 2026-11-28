@@ -53,7 +53,7 @@ struct EndpointDetail: View {
                     Text(endpoint.name)
                         .font(.title2.weight(.semibold))
                         .lineLimit(2)
-                    ProviderBadge(endpoint: endpoint)
+                    ProviderBadge(endpoint: endpoint, language: model.language)
                 }
                 Spacer(minLength: 0)
                 if let report {
@@ -66,7 +66,7 @@ struct EndpointDetail: View {
                     DetailLine(label: L10n.t("模型", "Model"), value: endpoint.model, icon: "cube")
                 }
                 GridRow {
-                    DetailLine(label: L10n.t("端点", "Endpoint"), value: endpoint.baseURL, icon: "link")
+                    DetailLine(label: L10n.t("端点", "Endpoint"), value: Redactor.scrubURL(endpoint.baseURL), icon: "link")
                 }
                 if let origin = endpoint.origin {
                     GridRow {
@@ -103,18 +103,21 @@ struct EndpointDetail: View {
                         case .started(let kind):
                             Text(L10n.t("正在执行：\(kind.localizedName)", "Running: \(kind.localizedName)"))
                         case .finished(let outcome):
-                            Text(L10n.t("完成：\(outcome.kind.localizedName) · \(outcome.summary)", "Done: \(outcome.kind.localizedName) · \(outcome.summary)"))
+                            Text(L10n.t("完成：\(outcome.kind.localizedName) · \(Redactor.scrub(outcome.summary))", "Done: \(outcome.kind.localizedName) · \(Redactor.scrub(outcome.summary))"))
                         case .message(let text):
-                            Text(text)
+                            Text(Redactor.scrub(text))
                         }
                         Spacer()
                         Text(L10n.t("\(progress.completed)/\(progress.total) · 已用 \(progress.spentTokens) tokens", "\(progress.completed)/\(progress.total) · \(progress.spentTokens) tokens spent"))
+                            .monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
                     .font(.caption)
                 } else {
-                    ProgressView(L10n.t("准备中…", "Preparing…"))
+                    ProgressView()
+                    Text(L10n.t("正在初始化…", "Preparing probes…"))
                         .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -135,6 +138,7 @@ struct EndpointDetail: View {
                         Label(L10n.t("开始探测", "Run probe"), systemImage: "play.fill")
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled(model.runningID != nil)
                     Button {
                         model.beginEdit(endpoint)
                     } label: {
@@ -153,55 +157,68 @@ struct EndpointDetail: View {
         }
     }
 
+    private func localizedContextSource(_ raw: String?) -> String {
+        switch raw {
+        case "metadata":
+            return L10n.t("来自目录元数据", "From catalog metadata")
+        case "validation error":
+            return L10n.t("由上限报错解析", "From validation error")
+        case "payload search":
+            return L10n.t("载荷二分实测", "Measured by payload search")
+        case let value?:
+            return value
+        case nil:
+            return L10n.t("上游未声明", "Not declared by the upstream")
+        }
+    }
+
     // MARK: - Stats
 
     private func stats(_ report: EndpointReport) -> some View {
         let metrics = report.totalMetrics
         let context = report.outcome(.contextWindow)
         let declared = endpoint.declaredContextWindow ?? context?.details["tokens"].flatMap(Int.init)
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                StatCard(
-                    title: L10n.t("首 token 延迟", "Time to first token"),
-                    value: Fmt.duration(metrics.timeToFirstTokenMS).replacingOccurrences(of: " ", with: ""),
-                    unit: nil,
-                    symbol: "timer",
-                    tint: .blue,
-                    caption: L10n.t("流式请求发出到第一个 token", "Request sent to first streamed token")
-                )
-                StatCard(
-                    title: L10n.t("输出速度", "Output speed"),
-                    value: Fmt.speed(metrics.outputTokensPerSecond),
-                    unit: "tok/s",
-                    symbol: "speedometer",
-                    tint: .purple,
-                    caption: metrics.outputTokensPerSecond == nil ? L10n.t("未测到增量输出", "No streamed output measured") : L10n.t("按上游 usage 计算", "Computed from upstream usage")
-                )
-                StatCard(
-                    title: L10n.t("上下文窗口", "Context window"),
-                    value: declared.map { Fmt.tokens($0) } ?? "—",
-                    unit: declared == nil ? nil : "tokens",
-                    symbol: "arrow.left.and.right.text.vertical",
-                    tint: .teal,
-                    caption: context?.details["source"] ?? L10n.t("上游未声明", "Not declared by the upstream")
-                )
-                StatCard(
-                    title: L10n.t("本次消耗", "Tokens spent"),
-                    value: Fmt.tokens(metrics.totalTokens),
-                    unit: "tokens",
-                    symbol: "number",
-                    tint: .orange,
-                    caption: L10n.t("输入 \(metrics.inputTokens) / 输出 \(metrics.outputTokens)", "in \(metrics.inputTokens) / out \(metrics.outputTokens)")
-                )
-                StatCard(
-                    title: L10n.t("总耗时", "Total duration"),
-                    value: Fmt.duration(report.durationMS),
-                    unit: nil,
-                    symbol: "clock",
-                    tint: .gray,
-                    caption: L10n.t("\(report.outcomes.count) 个探针", "\(report.outcomes.count) probes")
-                )
-            }
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 156, maximum: 260), spacing: 10)], spacing: 10) {
+            StatCard(
+                title: L10n.t("首 token 延迟", "Time to first token"),
+                value: Fmt.duration(metrics.timeToFirstTokenMS),
+                unit: nil,
+                symbol: "timer",
+                tint: .blue,
+                caption: L10n.t("流式请求发出到第一个 token", "Request sent to first streamed token")
+            )
+            StatCard(
+                title: L10n.t("输出速度", "Output speed"),
+                value: Fmt.speed(metrics.outputTokensPerSecond),
+                unit: "tok/s",
+                symbol: "speedometer",
+                tint: .purple,
+                caption: metrics.outputTokensPerSecond == nil ? L10n.t("未测到增量输出", "No streamed output measured") : L10n.t("按上游 usage 计算", "Computed from upstream usage")
+            )
+            StatCard(
+                title: L10n.t("上下文窗口", "Context window"),
+                value: declared.map { Fmt.tokens($0) } ?? "—",
+                unit: declared == nil ? nil : "tokens",
+                symbol: "arrow.left.and.right.text.vertical",
+                tint: .teal,
+                caption: localizedContextSource(context?.details["source"])
+            )
+            StatCard(
+                title: L10n.t("本次消耗", "Tokens spent"),
+                value: Fmt.tokens(metrics.totalTokens),
+                unit: "tokens",
+                symbol: "number",
+                tint: .orange,
+                caption: L10n.t("输入 \(metrics.inputTokens) / 输出 \(metrics.outputTokens)", "in \(metrics.inputTokens) / out \(metrics.outputTokens)")
+            )
+            StatCard(
+                title: L10n.t("总耗时", "Total duration"),
+                value: Fmt.duration(report.durationMS),
+                unit: nil,
+                symbol: "clock",
+                tint: .gray,
+                caption: L10n.t("\(report.outcomes.count) 个探针", "\(report.outcomes.count) probes")
+            )
         }
     }
 
@@ -263,6 +280,7 @@ struct EndpointDetail: View {
 
     private var historySection: some View {
         let samples = Array(model.history.suffix(40))
+        let speedSamples = samples.filter { $0.outputTokensPerSecond != nil }
         return SectionCard(
             title: L10n.t("速度趋势", "Speed trend"),
             systemImage: "chart.xyaxis.line",
@@ -273,13 +291,13 @@ struct EndpointDetail: View {
                     .disabled(samples.isEmpty)
             )
         ) {
-            if samples.count < 2 {
-                Text(L10n.t("再运行几次即可看到趋势（当前 \(samples.count) 次记录）。", "Run a few more probes to see a trend (\(samples.count) samples so far)."))
+            if speedSamples.count < 2 {
+                Text(L10n.t("再运行几次含流式测速的探针即可看到趋势（当前 \(speedSamples.count) 次有效测速）。", "Run a few more streaming speed probes to see a trend (\(speedSamples.count) speed samples so far)."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
                 Chart {
-                    ForEach(samples) { sample in
+                    ForEach(speedSamples) { sample in
                         if let speed = sample.outputTokensPerSecond {
                             LineMark(
                                 x: .value(L10n.t("时间", "Time"), sample.date),
@@ -313,7 +331,6 @@ struct EndpointDetail: View {
                 Text(L10n.t("深度", "Deep")).tag(ProbePlan.deep)
             }
             .pickerStyle(.segmented)
-            .frame(width: 190)
             .help(L10n.t("免费：不消耗 completion tokens；快速：默认；深度：含上下文载荷搜索，会消耗输入 tokens", "Free: no completion tokens. Quick: default. Deep: adds the payload context search, which spends input tokens"))
 
             if model.runningID == endpoint.id {
@@ -322,18 +339,25 @@ struct EndpointDetail: View {
                 } label: {
                     Label(L10n.t("取消", "Cancel"), systemImage: "stop.fill")
                 }
+                .accessibilityLabel(L10n.t("取消探测", "Cancel probe"))
+                .help(L10n.t("取消当前探测 (⌘.)", "Cancel running probe (⌘.)"))
             } else {
                 Button {
                     model.run(endpoint)
                 } label: {
                     Label(L10n.t("运行探针", "Run probe"), systemImage: "play.fill")
                 }
-                .keyboardShortcut(.return, modifiers: .command)
                 .buttonStyle(.borderedProminent)
+                .disabled(model.runningID != nil)
+                .accessibilityLabel(L10n.t("运行探针", "Run probe"))
+                .help(L10n.t("运行当前端点探针 (⌘↩)", "Run probes for this endpoint (⌘↩)"))
             }
 
             Menu {
                 Button(L10n.t("编辑端点…", "Edit endpoint…")) { model.beginEdit(endpoint) }
+                Button(endpoint.enabled ? L10n.t("停用端点", "Disable endpoint") : L10n.t("启用端点", "Enable endpoint")) {
+                    model.toggleEnabled(endpoint)
+                }
                 Button(L10n.t("复制端点", "Duplicate endpoint")) { model.duplicate(endpoint) }
                 Divider()
                 if let report {
@@ -350,6 +374,8 @@ struct EndpointDetail: View {
             } label: {
                 Label(L10n.t("更多", "More"), systemImage: "ellipsis.circle")
             }
+            .accessibilityLabel(L10n.t("更多操作", "More actions"))
+            .help(L10n.t("更多操作", "More actions"))
         }
     }
 
@@ -398,6 +424,7 @@ struct VerdictPill: View {
         .padding(.vertical, 7)
         .background(verdict.color.opacity(0.12), in: Capsule())
         .overlay(Capsule().strokeBorder(verdict.color.opacity(0.3), lineWidth: 0.5))
+        .accessibilityElement(children: .combine)
     }
 }
 

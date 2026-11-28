@@ -15,7 +15,9 @@ import Foundation
 /// The database is always opened read-only (`?mode=ro`) and never written.
 public enum CCSwitchReader {
     public static func databasePath(environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
-        if let override = environment["CC_SWITCH_DB"], !override.isEmpty { return override }
+        if let override = environment["CC_SWITCH_DB"], !override.isEmpty {
+            return PathTools.expand(override, environment: environment)
+        }
         return PathTools.homeDirectory + "/.cc-switch/cc-switch.db"
     }
 
@@ -126,14 +128,23 @@ public enum CCSwitchReader {
                 let provider = ProviderInference.kind(from: providerName)
                 let baseURL = provider.defaultBaseURL ?? "https://api.openai.com/v1"
                 let models = catalog.isEmpty ? [environment["OPENAI_MODEL"] ?? "gpt-5"] : catalog.prefix(3).map(\.id)
+                let wire = provider.defaultWireAPI
+                var fallbackAuth = AuthConfig(style: .bearer, secret: .inline(key))
+                if wire == .anthropicMessages {
+                    fallbackAuth.style = .header
+                    fallbackAuth.headerName = "x-api-key"
+                } else if wire == .googleGemini {
+                    fallbackAuth.style = .header
+                    fallbackAuth.headerName = "x-goog-api-key"
+                }
                 produced = models.map { model in
                     ProbeEndpoint(
                         name: "\(label) · \(model)",
                         provider: provider,
-                        wireAPI: provider == .anthropic ? .anthropicMessages : .openAIChat,
+                        wireAPI: wire,
                         baseURL: baseURL,
                         model: model,
-                        auth: AuthConfig(style: .bearer, secret: .inline(key)),
+                        auth: fallbackAuth,
                         origin: origin,
                         declaredContextWindow: catalog.first { $0.id == model }?.contextWindow,
                         declaredMaxOutputTokens: catalog.first { $0.id == model }?.maxOutputTokens,
@@ -190,27 +201,38 @@ public enum CCSwitchReader {
 
     static func geminiEndpoints(config: [String: Any], origin: EndpointOrigin, label: String) -> [ProbeEndpoint] {
         let env = (config["env"] as? [String: Any]) ?? [:]
-        let baseURL = ClaudeCodeConfigReader.stringValue(env["GEMINI_BASE_URL"])
+        let explicitBase = ClaudeCodeConfigReader.stringValue(env["GEMINI_BASE_URL"])
             ?? ClaudeCodeConfigReader.stringValue(env["GOOGLE_GEMINI_BASE_URL"])
-            ?? "https://generativelanguage.googleapis.com/v1beta"
+        let baseURL = explicitBase ?? "https://generativelanguage.googleapis.com/v1beta"
         let key = ClaudeCodeConfigReader.stringValue(env["GEMINI_API_KEY"])
             ?? ClaudeCodeConfigReader.stringValue(env["GOOGLE_API_KEY"])
             ?? ClaudeCodeConfigReader.stringValue(env["GOOGLE_GEMINI_API_KEY"])
 
         var model = ClaudeCodeConfigReader.stringValue(env["GEMINI_MODEL"])
-        if model == nil, let rawConfig = config["config"] as? String, !rawConfig.isEmpty,
-           let parsed = (try? JSONSerialization.jsonObject(with: Data(rawConfig.utf8))) as? [String: Any] {
-            model = (parsed["model"] as? String) ?? ((parsed["modelConfig"] as? [String: Any])?["model"] as? String)
+        if model == nil {
+            let parsedConfig: [String: Any]?
+            if let dict = config["config"] as? [String: Any] {
+                parsedConfig = dict
+            } else if let rawConfig = config["config"] as? String, !rawConfig.isEmpty {
+                parsedConfig = (try? JSONSerialization.jsonObject(with: Data(rawConfig.utf8))) as? [String: Any]
+            } else {
+                parsedConfig = nil
+            }
+            if let parsed = parsedConfig {
+                model = (parsed["model"] as? String) ?? ((parsed["modelConfig"] as? [String: Any])?["model"] as? String)
+            }
         }
         if let single = config["model"] as? String, !single.isEmpty { model = single }
+        guard explicitBase != nil || key != nil || model != nil else { return [] }
         let resolvedModel = model ?? "gemini-2.5-pro"
+        let provider: ProviderKind = explicitBase.map { ProviderInference.kind(from: $0, baseURL: $0) } ?? .google
 
         var auth = AuthConfig(style: .none)
         if let key { auth = AuthConfig(style: .header, headerName: "x-goog-api-key", secret: .inline(key)) }
 
         return [ProbeEndpoint(
             name: "\(label) · \(resolvedModel)",
-            provider: .google,
+            provider: provider == .custom && explicitBase == nil ? .google : provider,
             wireAPI: .googleGemini,
             baseURL: baseURL,
             model: resolvedModel,
@@ -247,6 +269,9 @@ public enum CCSwitchReader {
         if wireAPI == .anthropicMessages {
             auth.style = .header
             auth.headerName = "x-api-key"
+        } else if wireAPI == .googleGemini {
+            auth.style = .header
+            auth.headerName = "x-goog-api-key"
         }
         return models.map { model in
             ProbeEndpoint(
@@ -275,7 +300,7 @@ public enum CCSwitchReader {
             return hermesEndpoints(config: config, providerName: providerName, origin: origin, label: label)
         }
         if let env = config["env"] as? [String: Any] {
-            if env["ANTHROPIC_BASE_URL"] != nil || env["ANTHROPIC_AUTH_TOKEN"] != nil {
+            if env["ANTHROPIC_BASE_URL"] != nil || env["ANTHROPIC_AUTH_TOKEN"] != nil || env["ANTHROPIC_API_KEY"] != nil {
                 return ClaudeCodeConfigReader.endpoints(fromEnv: env, origin: origin, label: label)
             }
             if env["GEMINI_API_KEY"] != nil || env["GOOGLE_API_KEY"] != nil {
@@ -288,33 +313,36 @@ public enum CCSwitchReader {
     // MARK: - Database access
 
     static func fetchRows(path: String) -> [[String: Any]]? {
-        let uri = "file:\(path)?mode=ro"
+        let expanded = PathTools.expand(path)
         let sql = "SELECT app_type, name, is_current, settings_config FROM providers ORDER BY app_type ASC, is_current DESC, sort_index ASC;"
-        guard let output = ProcessRunner.run(ProcessRunner.sqlitePath, ["-json", uri, sql], timeout: 12) else { return nil }
+        guard let output = ProcessRunner.run(ProcessRunner.sqlitePath, ["-readonly", "-json", expanded, sql], timeout: 12) else { return nil }
         if !output.isSuccess {
             // Older sqlite3 builds lack `-json`; fall back to a delimited export.
-            return fetchRowsDelimited(path: path)
+            return fetchRowsDelimited(path: expanded)
         }
         let trimmed = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         guard let data = trimmed.data(using: .utf8),
               let array = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else {
-            return fetchRowsDelimited(path: path)
+            return fetchRowsDelimited(path: expanded)
         }
         return array
     }
 
     /// Fallback for `sqlite3` builds without `-json`.
     static func fetchRowsDelimited(path: String) -> [[String: Any]]? {
-        let uri = "file:\(path)?mode=ro"
-        let separator = "\u{1F}"
-        let sql = "SELECT app_type || '\(separator)' || name || '\(separator)' || is_current || '\(separator)' || settings_config FROM providers ORDER BY app_type ASC, is_current DESC, sort_index ASC;"
-        guard let output = ProcessRunner.run(ProcessRunner.sqlitePath, ["-separator", "\n", uri, sql], timeout: 12), output.isSuccess else { return nil }
+        let expanded = PathTools.expand(path)
+        let fieldSep = "\u{1F}"
+        let rowSep = "\u{1E}"
+        let sql = "SELECT COALESCE(app_type,'') || '\(fieldSep)' || COALESCE(name,'') || '\(fieldSep)' || COALESCE(is_current,0) || '\(fieldSep)' || COALESCE(settings_config,'') || '\(rowSep)' FROM providers ORDER BY app_type ASC, is_current DESC, sort_index ASC;"
+        guard let output = ProcessRunner.run(ProcessRunner.sqlitePath, ["-readonly", "-list", expanded, sql], timeout: 12), output.isSuccess else { return nil }
         var rows: [[String: Any]] = []
-        for line in output.stdout.components(separatedBy: .newlines) where !line.isEmpty {
-            let parts = line.components(separatedBy: separator)
+        for record in output.stdout.components(separatedBy: rowSep) {
+            let trimmedRecord = record.trimmingCharacters(in: .newlines)
+            guard !trimmedRecord.isEmpty else { continue }
+            let parts = trimmedRecord.components(separatedBy: fieldSep)
             guard parts.count >= 4 else { continue }
-            let settings = parts[3...].joined(separator: separator)
+            let settings = parts[3...].joined(separator: fieldSep)
             rows.append([
                 "app_type": parts[0],
                 "name": parts[1],

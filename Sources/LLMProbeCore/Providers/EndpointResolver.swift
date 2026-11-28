@@ -21,7 +21,8 @@ public enum EndpointResolverError: Error, Sendable {
     public var displayMessage: String {
         switch self {
         case .invalidBaseURL(let value): return "Base URL is not a valid absolute URL: \(value)"
-        case .missingCredential(let detail): return "Missing credential: \(detail)"
+        case .missingCredential(let detail):
+            return L10n.pick(zh: "找不到凭据：\(detail)", en: "Missing credential: \(detail)")
         }
     }
 }
@@ -49,6 +50,9 @@ public enum EndpointResolver {
             .map { URLQueryItem(name: $0.key, value: $0.value) }
 
         let secret = SecretResolver.resolve(endpoint.auth.secret)
+        if endpoint.auth.style != .none, !endpoint.auth.secret.isNone, secret == nil {
+            throw EndpointResolverError.missingCredential(endpoint.auth.secret.label)
+        }
 
         switch endpoint.auth.style {
         case .none:
@@ -102,5 +106,5 @@ public enum EndpointResolver {
 }
 
 public enum LLMProbeVersion {
-    public static let short = "0.2.0"
+    public static let short = "0.2.1"
 }

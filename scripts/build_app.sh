@@ -103,7 +103,8 @@ done
 if [ "$signed" -eq 1 ] && codesign --verify --deep --strict "$STAGED_APP" 2>/dev/null; then
   echo "    signature verified"
 else
-  echo "    WARNING: ad-hoc signing failed after retries; macOS may refuse to launch the app" >&2
+  echo "    ERROR: ad-hoc signing failed after retries" >&2
+  exit 1
 fi
 
 echo "==> Installing to $APP_DIR"
@@ -115,8 +116,9 @@ ditto --norsrc --noextattr --noqtn "$STAGED_APP" "$APP_DIR"
 find "$STAGE" -depth -delete 2>/dev/null || true
 
 if ! codesign --verify --deep --strict "$APP_DIR" 2>/dev/null; then
-  echo "    WARNING: the installed copy no longer verifies; run:" >&2
+  echo "    ERROR: the installed copy no longer verifies; run:" >&2
   echo "    xattr -cr \"$APP_DIR\" && codesign --force --deep --sign - \"$APP_DIR\"" >&2
+  exit 1
 fi
 
 echo "==> Done: $APP_DIR"

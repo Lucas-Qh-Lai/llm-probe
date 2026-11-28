@@ -151,14 +151,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// running, and a reopen with no windows to restore leaves an app that is
     /// running but shows nothing at all. Make sure that never sticks.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            let windows = sender.windows.filter { $0.canBecomeMain }
-            if let window = windows.first {
+        let mainWindows = sender.windows.filter {
+            $0.canBecomeMain && !$0.isSheet && !self.isSettingsWindow($0)
+        }
+        let hasVisibleMain = mainWindows.contains { $0.isVisible }
+        if !flag || !hasVisibleMain {
+            if let window = mainWindows.first {
                 window.makeKeyAndOrderFront(nil)
             } else {
-                createFallbackWindowIfNeeded()
+                createFallbackWindowIfNeeded(force: true)
             }
-            sender.activate(ignoringOtherApps: true)
+            sender.activate()
         }
         return true
     }
@@ -198,13 +201,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Without this the hosting controller resizes the window to the content's
         // fitting size as soon as the state load replaces what the detail view
         // shows, which is the collapse this class exists to prevent.
-        if #available(macOS 13.0, *) { host.sizingOptions = [] }
+        host.sizingOptions = []
         window.contentViewController = host
         window.center()
         fallbackWindow = window
         FileHandle.standardError.write(Data("WINDOWDEBUG fallback-created\n".utf8))
         window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         if force {
             existingMainWindows.filter { $0 !== window }.forEach { $0.close() }
         }
@@ -241,7 +244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // sees the app "not opening". Activating again is what breaks the tie.
         if !NSApp.windows.contains(where: { $0.canBecomeMain }) {
             NSRunningApplication.current.activate(options: [.activateAllWindows])
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
         }
         if ProcessInfo.processInfo.environment["LLM_PROBE_WINDOW_DEBUG"] != nil {
             let dump = NSApp.windows.map { w in
@@ -268,6 +271,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.center()
         }
         window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
     }
 }

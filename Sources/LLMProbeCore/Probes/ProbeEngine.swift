@@ -23,6 +23,9 @@ public struct ProbeProgress: Sendable {
 /// Runs the probe suite against one endpoint and produces a report.
 public final class ProbeEngine: @unchecked Sendable {
     private let client: HTTPClient
+    private let stateLock = NSLock()
+    private var activeState: RunState?
+    private var preCancelled = false
 
     public init(client: HTTPClient = .shared) {
         self.client = client
@@ -42,8 +45,16 @@ public final class ProbeEngine: @unchecked Sendable {
         do {
             resolved = try EndpointResolver.resolve(endpoint)
         } catch {
-            let failure = ProbeFailure(category: .network, message: (error as? EndpointResolverError)?.displayMessage ?? "\(error)")
-            let outcome = ProbeOutcome(kind: .connectivity, status: .failed, summary: failure.message, failure: failure)
+            let category: ProbeFailure.Category
+            if case EndpointResolverError.missingCredential = error {
+                category = .authentication
+            } else {
+                category = .network
+            }
+            let message = (error as? EndpointResolverError)?.displayMessage ?? "\(error)"
+            let scrubbed = Redactor.scrub(message)
+            let failure = ProbeFailure(category: category, message: scrubbed)
+            let outcome = ProbeOutcome(kind: .connectivity, status: .failed, summary: scrubbed, failure: failure)
             return EndpointReport(
                 endpoint: endpoint,
                 startedAt: startedAt,
@@ -65,6 +76,9 @@ public final class ProbeEngine: @unchecked Sendable {
             progress: progress
         )
 
+        setActiveState(state)
+        defer { clearActiveState(state) }
+
         // Connectivity and catalog share one request, so it always runs first.
         var orderedKinds = plan.kinds
         orderedKinds.removeAll { $0 == .connectivity || $0 == .catalog }
@@ -75,10 +89,21 @@ public final class ProbeEngine: @unchecked Sendable {
         state.totalSteps = orderedKinds.count
 
         for kind in orderedKinds {
-            if state.isCancelled { break }
-            if state.spentTokens > plan.tokenBudget, kind.isTokenHeavy || kind != .connectivity {
-                let outcome = ProbeOutcome.skipped(kind, reason: "Token budget of \(plan.tokenBudget) reached.")
+            if state.isCancelled || Task.isCancelled {
+                state.cancel()
+                break
+            }
+            if state.spentTokens > plan.tokenBudget, kind != .connectivity {
+                let outcome = ProbeOutcome.skipped(
+                    kind,
+                    reason: L10n.pick(
+                        zh: "已达到 \(plan.tokenBudget) tokens 预算上限。",
+                        en: "Token budget of \(plan.tokenBudget) reached."
+                    )
+                )
+                state.completedSteps += 1
                 state.record(outcome)
+                state.progress?(ProbeProgress(event: .finished(outcome), completed: state.completedSteps, total: state.totalSteps, spentTokens: state.spentTokens))
                 continue
             }
             state.progress?(ProbeProgress(event: .started(kind), completed: state.completedSteps, total: state.totalSteps, spentTokens: state.spentTokens))
@@ -88,11 +113,7 @@ public final class ProbeEngine: @unchecked Sendable {
             case .connectivity, .catalog:
                 outcome = await runCatalogProbe(state: state, includeCatalog: plan.kinds.contains(.catalog))
                 state.completedSteps += 1
-                state.record(outcome, countsAsStep: false)
-                if plan.kinds.contains(.catalog), kind == .connectivity {
-                    // `runCatalogProbe` produced both outcomes; the catalog one is
-                    // already recorded, so only the connectivity step remains.
-                }
+                state.record(outcome)
                 state.progress?(ProbeProgress(event: .finished(outcome), completed: state.completedSteps, total: state.totalSteps, spentTokens: state.spentTokens))
                 continue
             case .chat:
@@ -138,20 +159,39 @@ public final class ProbeEngine: @unchecked Sendable {
         )
     }
 
-    public func cancel() { cancelled = true }
-    private var cancelled = false
+    private func setActiveState(_ state: RunState) {
+        stateLock.lock()
+        if preCancelled { state.cancel() }
+        activeState = state
+        stateLock.unlock()
+    }
+
+    private func clearActiveState(_ state: RunState) {
+        stateLock.lock()
+        if activeState === state { activeState = nil }
+        stateLock.unlock()
+    }
+
+    public func cancel() {
+        stateLock.lock()
+        preCancelled = true
+        let state = activeState
+        stateLock.unlock()
+        state?.cancel()
+    }
 
     // MARK: - Connectivity and catalog
 
     private func runCatalogProbe(state: RunState, includeCatalog: Bool) async -> ProbeOutcome {
         let started = Date()
-        guard let spec = state.adapter.modelsRequest(resolved: state.resolved) else {
-            state.findings[.embeddings] = CapabilityFinding(
-                capability: .embeddings,
-                level: .unknown,
-                evidence: .config,
-                detail: "This wire API has no listable catalog."
-            )
+        guard var spec = state.adapter.modelsRequest(resolved: state.resolved) else {
+            if includeCatalog {
+                state.record(ProbeOutcome(
+                    kind: .catalog,
+                    status: .warning,
+                    summary: L10n.pick(zh: "该协议没有可列举的模型目录。", en: "This wire API has no listable catalog.")
+                ))
+            }
             return ProbeOutcome(
                 kind: .connectivity,
                 status: .warning,
@@ -159,6 +199,7 @@ public final class ProbeEngine: @unchecked Sendable {
                 durationMS: Date().timeIntervalSince(started) * 1000
             )
         }
+        spec.timeout = state.plan.requestTimeout
 
         do {
             let payload = try await client.send(spec)
@@ -168,19 +209,20 @@ public final class ProbeEngine: @unchecked Sendable {
                 state.catalog = models
                 if let match = ModelCatalogIndex.match(model: state.endpoint.model, in: models) {
                     state.metadata = match
-                    // Agent configs decorate model ids (`[1M]`, `:free`) while the
-                    // upstream catalog lists the bare id. Adopt the catalog
-                    // spelling so real requests are accepted.
                     if match.id.lowercased() != state.endpoint.model.lowercased() {
                         state.canonicalModel = match.id
                         state.resolved.endpoint.model = match.id
                     }
                     if let context = match.contextWindow {
-                        state.findings[.chat] = state.findings[.chat] ?? CapabilityFinding(capability: .chat, level: .supported, evidence: .metadata, detail: "Declared by catalog metadata.")
+                        if state.findings[.chat]?.evidence != .liveProbe {
+                            state.findings[.chat] = state.findings[.chat] ?? CapabilityFinding(capability: .chat, level: .supported, evidence: .metadata, detail: "Declared by catalog metadata.")
+                        }
                         state.recordDeclaredContext(context, evidence: .metadata)
                     }
                     if let maxOutput = match.maxOutputTokens { state.recordDeclaredMaxOutput(maxOutput, evidence: .metadata) }
                     for (capability, level) in match.capabilities {
+                        // Never downgrade or overwrite live-probe evidence with metadata.
+                        if state.findings[capability]?.evidence == .liveProbe { continue }
                         state.findings[capability] = CapabilityFinding(
                             capability: capability,
                             level: level,
@@ -189,25 +231,26 @@ public final class ProbeEngine: @unchecked Sendable {
                         )
                     }
                 }
-                var detail = models.isEmpty
-                    ? L10n.pick(zh: "端点有响应，但模型目录是空的。", en: "Endpoint answered but the catalog is empty.")
-                    : L10n.pick(zh: "列出 \(models.count) 个模型。", en: "\(models.count) models listed.")
-                if let canonical = state.canonicalModel {
-                    detail += L10n.pick(zh: "模型 ID 已解析为 \(canonical)。", en: " Model id resolved to \(canonical).")
+                if includeCatalog {
+                    var detail = models.isEmpty
+                        ? L10n.pick(zh: "端点有响应，但模型目录是空的。", en: "Endpoint answered but the catalog is empty.")
+                        : L10n.pick(zh: "列出 \(models.count) 个模型。", en: "\(models.count) models listed.")
+                    if let canonical = state.canonicalModel {
+                        detail += L10n.pick(zh: " 模型 ID 已解析为 \(canonical)。", en: " Model id resolved to \(canonical).")
+                    }
+                    // Keep `requests: 0` on the paired catalog outcome so the single
+                    // HTTP GET `/models` call is not counted twice in `totalMetrics`.
+                    state.record(ProbeOutcome(
+                        kind: .catalog,
+                        status: .passed,
+                        summary: detail,
+                        details: [
+                            "models": "\(models.count)",
+                            "matched": ModelCatalogIndex.match(model: state.endpoint.model, in: models)?.id ?? "not found",
+                        ],
+                        metrics: ProbeMetrics(requests: 0, latencySamplesMS: [])
+                    ))
                 }
-                // No `chat` finding here on purpose: reachability alone does not
-                // prove generation works, and a placeholder would block later
-                // evidence from upgrading the answer.
-                state.record(ProbeOutcome(
-                    kind: .catalog,
-                    status: .passed,
-                    summary: detail,
-                    details: [
-                        "models": "\(models.count)",
-                        "matched": ModelCatalogIndex.match(model: state.endpoint.model, in: models)?.id ?? "not found",
-                    ],
-                    metrics: ProbeMetrics(requests: 1, latencySamplesMS: [duration])
-                ), countsAsStep: false)
                 return ProbeOutcome(
                     kind: .connectivity,
                     status: .passed,
@@ -218,9 +261,17 @@ public final class ProbeEngine: @unchecked Sendable {
                 )
             }
 
-            let classified = ErrorClassifier.classify(status: payload.status, body: payload.body, headers: payload.headers)
-            // 404/405 on `/models` means the host is up but has no catalog.
+            let classified = ErrorClassifier.classify(status: payload.status, body: payload.body, headers: payload.headers, knownSecrets: state.knownSecrets)
+            // 404/405/501 on `/models` means the host is up but has no catalog.
             if payload.status == 404 || payload.status == 405 || payload.status == 501 {
+                if includeCatalog {
+                    state.record(ProbeOutcome(
+                        kind: .catalog,
+                        status: .warning,
+                        summary: L10n.pick(zh: "端点未暴露模型目录路由（HTTP \(payload.status)）。", en: "No model catalog route (HTTP \(payload.status))."),
+                        details: ["http_status": "\(payload.status)"]
+                    ))
+                }
                 return ProbeOutcome(
                     kind: .connectivity,
                     status: .warning,
@@ -240,7 +291,7 @@ public final class ProbeEngine: @unchecked Sendable {
                 durationMS: duration
             )
         } catch {
-            let failure = Self.failure(from: error)
+            let failure = Self.failure(from: error, knownSecrets: state.knownSecrets)
             return ProbeOutcome(
                 kind: .connectivity,
                 status: .failed,
@@ -258,6 +309,7 @@ public final class ProbeEngine: @unchecked Sendable {
         let started = Date()
         let request = ChatRequest(
             messages: [.user(ProbePrompts.chat)],
+            system: "Follow instructions concisely.",
             maxOutputTokens: 12,
             temperature: 0,
             stream: false
@@ -284,20 +336,20 @@ public final class ProbeEngine: @unchecked Sendable {
             )
             state.findings[.systemPrompt] = CapabilityFinding(
                 capability: .systemPrompt,
-                level: .supported,
-                evidence: .heuristic,
-                detail: "This wire API carries a system instruction field."
+                level: isUsable ? .supported : .partial,
+                evidence: .liveProbe,
+                detail: "System instruction accepted in chat completion."
             )
             return ProbeOutcome(
                 kind: .chat,
                 status: isUsable ? .passed : .warning,
                 summary: isUsable
-                ? L10n.pick(zh: "补全在 \(Int(duration)) ms 内返回。", en: "Completion returned in \(Int(duration)) ms.")
-                : L10n.pick(zh: "返回了空的补全结果。", en: "Empty completion."),
+                    ? L10n.pick(zh: "补全在 \(Int(duration)) ms 内返回。", en: "Completion returned in \(Int(duration)) ms.")
+                    : L10n.pick(zh: "返回了空的补全结果。", en: "Empty completion."),
                 details: [
                     "finish_reason": response.finishReason ?? "—",
                     "model_echo": response.modelEcho ?? "—",
-                    "sample": String(text.prefix(80)),
+                    "sample": Redactor.scrub(String(text.prefix(80)), knownSecrets: state.knownSecrets),
                 ],
                 metrics: state.metrics(usage: response.usage, promptText: ProbePrompts.chat, responseText: text, totalMS: duration),
                 durationMS: duration
@@ -314,6 +366,7 @@ public final class ProbeEngine: @unchecked Sendable {
         var lastFailure: ProbeFailure?
 
         for _ in 0..<rounds {
+            if state.isCancelled || Task.isCancelled { break }
             let request = ChatRequest(
                 messages: [.user(ProbePrompts.streaming)],
                 maxOutputTokens: 96,
@@ -323,13 +376,16 @@ public final class ProbeEngine: @unchecked Sendable {
             let result = await streamChat(request, state: state)
             if let failure = result.failure {
                 lastFailure = failure
+                if !result.text.isEmpty || !result.reasoning.isEmpty {
+                    samples.append(result)
+                }
                 break
             }
             samples.append(result)
         }
 
         guard !samples.isEmpty else {
-            let failure = lastFailure ?? ProbeFailure(category: .unknown, message: "No streamed response.")
+            let failure = lastFailure ?? ProbeFailure(category: .unknown, message: L10n.pick(zh: "没有收到流式响应。", en: "No streamed response."))
             return ProbeOutcome(kind: .streaming, status: .failed, summary: failure.message, failure: failure, startedAt: started, durationMS: Date().timeIntervalSince(started) * 1000)
         }
 
@@ -339,7 +395,8 @@ public final class ProbeEngine: @unchecked Sendable {
         let medianSpeed = speeds.isEmpty ? nil : speeds[speeds.count / 2]
         let sawDeltas = samples.contains(where: { $0.receivedDelta })
         let singleBlock = samples.contains(where: { $0.respondedAsSingleBlock })
-        let producedText = samples.contains { !$0.text.isEmpty }
+        let producedText = samples.contains { !$0.text.isEmpty || !$0.reasoning.isEmpty }
+        let partialFailure = lastFailure
 
         let totalInput = samples.reduce(0) { $0 + $1.usage.inputTokens }
         let totalOutput = samples.reduce(0) { $0 + $1.usage.outputTokens }
@@ -347,13 +404,15 @@ public final class ProbeEngine: @unchecked Sendable {
 
         state.findings[.streaming] = CapabilityFinding(
             capability: .streaming,
-            level: sawDeltas ? .supported : (singleBlock ? .partial : (producedText ? .partial : .unknown)),
+            level: (sawDeltas && partialFailure == nil) ? .supported : ((singleBlock || producedText) ? .partial : .unknown),
             evidence: .liveProbe,
-            detail: sawDeltas
-                ? "Incremental deltas observed."
-                : (singleBlock
-                    ? "The streaming flag was ignored; the answer arrived as one block."
-                    : "No incremental text observed."),
+            detail: partialFailure != nil
+                ? "Stream interrupted: \(partialFailure!.message)"
+                : (sawDeltas
+                    ? "Incremental deltas observed."
+                    : (singleBlock
+                        ? "The streaming flag was ignored; the answer arrived as one block."
+                        : "No incremental text observed.")),
             tokenCost: totalInput + totalOutput
         )
 
@@ -362,22 +421,28 @@ public final class ProbeEngine: @unchecked Sendable {
         if let medianSpeed { parts.append(String(format: "%.1f tok/s", medianSpeed)) }
         if rounds > 1 { parts.append(L10n.pick(zh: "\(samples.count) 次取中位数", en: "median of \(samples.count)")) }
         if singleBlock { parts.append(L10n.pick(zh: "忽略 stream 标志", en: "stream flag ignored")) }
+        if partialFailure != nil { parts.append(L10n.pick(zh: "部分采样中断", en: "partial interruption")) }
         if parts.isEmpty {
             parts.append(producedText
                 ? L10n.pick(zh: "整段一次性返回。", en: "Answer arrived in one block.")
                 : L10n.pick(zh: "没有观察到文本。", en: "No text observed."))
         }
 
+        var details: [String: String] = [
+            "tokens_counted": estimated
+                ? L10n.pick(zh: "估算", en: "estimated")
+                : L10n.pick(zh: "上游报告", en: "reported by upstream"),
+            "samples": "\(samples.count)",
+        ]
+        if let partialFailure {
+            details["partial_error"] = partialFailure.message
+        }
+
         return ProbeOutcome(
             kind: .streaming,
-            status: sawDeltas ? .passed : .warning,
+            status: (sawDeltas && partialFailure == nil) ? .passed : .warning,
             summary: parts.joined(separator: " · "),
-            details: [
-                "tokens_counted": estimated
-                    ? L10n.pick(zh: "估算", en: "estimated")
-                    : L10n.pick(zh: "上游报告", en: "reported by upstream"),
-                "samples": "\(samples.count)",
-            ],
+            details: details,
             metrics: ProbeMetrics(
                 requests: samples.count,
                 inputTokens: totalInput,
@@ -387,6 +452,7 @@ public final class ProbeEngine: @unchecked Sendable {
                 outputTokensPerSecond: medianSpeed,
                 latencySamplesMS: ttfts
             ),
+            failure: partialFailure,
             durationMS: Date().timeIntervalSince(started) * 1000
         )
     }
@@ -407,15 +473,24 @@ public final class ProbeEngine: @unchecked Sendable {
 
         switch await callChat(request, state: state) {
         case .failure(let failure, let duration):
-            if failure.category == .unsupportedCapability || failure.httpStatus == 400 {
-                state.findings[.tools] = CapabilityFinding(
-                    capability: .tools,
-                    level: .unsupported,
-                    evidence: .liveProbe,
-                    detail: failure.message
-                )
-            }
-            return ProbeOutcome(kind: .tools, status: .unsupported, summary: failure.message, failure: failure, startedAt: started, durationMS: duration)
+            let msg = failure.message.lowercased()
+            let complainsAboutTools = msg.contains("tool") || msg.contains("function") || msg.contains("tool_choice")
+            let isRejection = failure.category == .unsupportedCapability
+                || (failure.category == .invalidRequest && complainsAboutTools)
+            state.findings[.tools] = CapabilityFinding(
+                capability: .tools,
+                level: isRejection ? .unsupported : .unknown,
+                evidence: .liveProbe,
+                detail: failure.message
+            )
+            return ProbeOutcome(
+                kind: .tools,
+                status: isRejection ? .unsupported : .warning,
+                summary: failure.message,
+                failure: failure,
+                startedAt: started,
+                durationMS: duration
+            )
         case .success(let response, let duration):
             let calls = response.toolCalls
             let named = calls.contains { $0.name == ToolSpec.echoProbe().name || $0.name == ProbePrompts.reportValueTool().name }
@@ -471,8 +546,6 @@ public final class ProbeEngine: @unchecked Sendable {
         )
         switch await callChat(request, state: state) {
         case .failure(let failure, let duration):
-            // Only call vision unsupported when the upstream actually complained
-            // about the image; a generic 400/404 means something else is broken.
             let message = failure.message.lowercased()
             let complainsAboutImage = message.contains("image")
                 || message.contains("vision")
@@ -497,21 +570,33 @@ public final class ProbeEngine: @unchecked Sendable {
             )
         case .success(let response, let duration):
             let text = response.text.lowercased()
-            let recognised = text.contains("red")
+            let recognised = text.contains("red") || text.contains("红")
+            let claimsNoImage = !recognised && (
+                text.contains("no image") || text.contains("cannot see")
+                || text.contains("don't see") || text.contains("unable to view")
+                || text.contains("没有图片") || text.contains("看不到")
+            )
+            let level: SupportLevel = recognised ? .supported : (claimsNoImage ? .unsupported : .partial)
             state.findings[.vision] = CapabilityFinding(
                 capability: .vision,
-                level: .supported,
+                level: level,
                 evidence: .liveProbe,
-                detail: recognised ? "The image was accepted and described correctly." : "The image was accepted; description: \(response.text.prefix(40))",
+                detail: recognised
+                    ? "The image was accepted and described correctly."
+                    : (claimsNoImage
+                        ? "The proxy accepted the request, but the model reported seeing no image."
+                        : "The image was accepted; description: \(Redactor.scrub(String(response.text.prefix(40)), knownSecrets: state.knownSecrets))"),
                 tokenCost: response.usage.total
             )
             return ProbeOutcome(
                 kind: .vision,
-                status: .passed,
+                status: recognised ? .passed : (claimsNoImage ? .unsupported : .warning),
                 summary: recognised
                     ? L10n.pick(zh: "图像被接受，且识别正确。", en: "Image accepted and identified correctly.")
-                    : L10n.pick(zh: "图像被接受。", en: "Image accepted."),
-                details: ["answer": String(response.text.prefix(60))],
+                    : (claimsNoImage
+                        ? L10n.pick(zh: "请求被放行，但模型表示看不到图片。", en: "Request accepted, but model saw no image.")
+                        : L10n.pick(zh: "图像被接受，但回答未确认颜色。", en: "Image accepted, colour unconfirmed.")),
+                details: ["answer": Redactor.scrub(String(response.text.prefix(60)), knownSecrets: state.knownSecrets)],
                 metrics: state.metrics(usage: response.usage, promptText: ProbePrompts.vision, responseText: response.text, totalMS: duration),
                 durationMS: duration
             )
@@ -531,6 +616,25 @@ public final class ProbeEngine: @unchecked Sendable {
         )
         switch await callChat(request, state: state) {
         case .failure(let schemaFailure, let duration):
+            let shouldTryFallback = schemaFailure.category == .unsupportedCapability || schemaFailure.category == .invalidRequest
+            guard shouldTryFallback, state.endpoint.wireAPI != .anthropicMessages else {
+                let level: SupportLevel = shouldTryFallback ? .unsupported : .unknown
+                state.findings[.structuredOutput] = CapabilityFinding(
+                    capability: .structuredOutput,
+                    level: level,
+                    evidence: .liveProbe,
+                    detail: schemaFailure.message
+                )
+                return ProbeOutcome(
+                    kind: .structuredOutput,
+                    status: shouldTryFallback ? .unsupported : .warning,
+                    summary: schemaFailure.message,
+                    failure: schemaFailure,
+                    startedAt: started,
+                    durationMS: duration
+                )
+            }
+
             // Schemas are optional in most wire APIs; retry with plain JSON mode
             // before declaring the capability unsupported.
             let fallback = ChatRequest(
@@ -542,21 +646,22 @@ public final class ProbeEngine: @unchecked Sendable {
             )
             switch await callChat(fallback, state: state) {
             case .failure(let jsonFailure, let jsonDuration):
+                let jsonRejected = jsonFailure.category == .unsupportedCapability || jsonFailure.category == .invalidRequest
                 state.findings[.structuredOutput] = CapabilityFinding(
                     capability: .structuredOutput,
-                    level: .unsupported,
+                    level: jsonRejected ? .unsupported : .unknown,
                     evidence: .liveProbe,
                     detail: jsonFailure.message
                 )
                 state.findings[.jsonMode] = CapabilityFinding(
                     capability: .jsonMode,
-                    level: .unsupported,
+                    level: jsonRejected ? .unsupported : .unknown,
                     evidence: .liveProbe,
                     detail: jsonFailure.message
                 )
                 return ProbeOutcome(
                     kind: .structuredOutput,
-                    status: .unsupported,
+                    status: jsonRejected ? .unsupported : .warning,
                     summary: L10n.pick(zh: "schema 被拒绝：\(schemaFailure.message)", en: "Schema rejected: \(schemaFailure.message)"),
                     details: ["json_mode": jsonFailure.message],
                     failure: jsonFailure,
@@ -565,32 +670,36 @@ public final class ProbeEngine: @unchecked Sendable {
                 )
             case .success(let response, let jsonDuration):
                 let valid = Self.isValidStructuredPayload(response.text)
+                let isAnyJSON = valid || Self.isJSONObject(response.text)
                 state.findings[.structuredOutput] = CapabilityFinding(
                     capability: .structuredOutput,
-                    level: .partial,
+                    level: isAnyJSON ? .partial : .unsupported,
                     evidence: .liveProbe,
-                    detail: "JSON object accepted; strict schema not supported.",
+                    detail: isAnyJSON ? "JSON object accepted; strict schema not supported." : "Strict schema not supported; JSON mode returned non-JSON text.",
                     tokenCost: response.usage.total
                 )
                 state.findings[.jsonMode] = CapabilityFinding(
                     capability: .jsonMode,
-                    level: valid ? .supported : .partial,
+                    level: isAnyJSON ? .supported : .unsupported,
                     evidence: .liveProbe,
-                    detail: valid ? "Valid JSON returned." : "JSON mode returned non-JSON text.",
+                    detail: isAnyJSON ? "Valid JSON returned." : "JSON mode returned non-JSON text.",
                     tokenCost: response.usage.total
                 )
                 return ProbeOutcome(
                     kind: .structuredOutput,
-                    status: valid ? .warning : .unsupported,
-                    summary: valid
-                ? L10n.pick(zh: "不支持严格 schema；JSON 模式可用。", en: "Strict schema unsupported; JSON mode works.")
-                : L10n.pick(zh: "不支持严格 schema；JSON 模式也失败。", en: "Strict schema unsupported; JSON mode failed."),
+                    status: isAnyJSON ? .warning : .unsupported,
+                    summary: isAnyJSON
+                        ? L10n.pick(zh: "不支持严格 schema；JSON 模式可用。", en: "Strict schema unsupported; JSON mode works.")
+                        : L10n.pick(zh: "不支持严格 schema；JSON 模式也失败。", en: "Strict schema unsupported; JSON mode failed."),
                     metrics: state.metrics(usage: response.usage, promptText: ProbePrompts.structured, responseText: response.text, totalMS: jsonDuration),
                     durationMS: duration + jsonDuration
                 )
             }
         case .success(let response, let duration):
-            let valid = Self.isValidStructuredPayload(response.text)
+            let payloadText = Self.structuredPayloadText(from: response)
+            let valid = Self.isValidStructuredPayload(payloadText)
+            let isAnthropicTool = state.endpoint.wireAPI == .anthropicMessages
+                && response.toolCalls.contains(where: { $0.name == "emit_structured_result" })
             state.findings[.structuredOutput] = CapabilityFinding(
                 capability: .structuredOutput,
                 level: valid ? .supported : .partial,
@@ -598,21 +707,23 @@ public final class ProbeEngine: @unchecked Sendable {
                 detail: valid ? "Schema-constrained JSON returned." : "Response was not the requested JSON.",
                 tokenCost: response.usage.total
             )
-            state.findings[.jsonMode] = CapabilityFinding(
-                capability: .jsonMode,
-                level: .supported,
-                evidence: .liveProbe,
-                detail: "JSON schema accepted.",
-                tokenCost: response.usage.total
-            )
+            if !isAnthropicTool {
+                state.findings[.jsonMode] = CapabilityFinding(
+                    capability: .jsonMode,
+                    level: valid ? .supported : (Self.isJSONObject(payloadText) ? .supported : .partial),
+                    evidence: .liveProbe,
+                    detail: valid ? "JSON schema accepted." : "JSON object not confirmed.",
+                    tokenCost: response.usage.total
+                )
+            }
             return ProbeOutcome(
                 kind: .structuredOutput,
                 status: valid ? .passed : .warning,
                 summary: valid
-                    ? L10n.pick(zh: "返回了受 schema 约束的 JSON。", en: "Schema-constrained JSON returned.")
-                    : L10n.pick(zh: "响应不是合法 JSON。", en: "Response was not valid JSON."),
-                details: ["sample": String(response.text.prefix(120))],
-                metrics: state.metrics(usage: response.usage, promptText: ProbePrompts.structured, responseText: response.text, totalMS: duration),
+                    ? L10n.pick(zh: "严格 JSON schema 校验通过。", en: "Strict JSON schema returned valid shape.")
+                    : L10n.pick(zh: "已返回响应，但未严格匹配 schema。", en: "Response returned, did not strictly match schema."),
+                details: ["sample": Redactor.scrub(String(payloadText.prefix(80)), knownSecrets: state.knownSecrets)],
+                metrics: state.metrics(usage: response.usage, promptText: ProbePrompts.structured, responseText: payloadText, totalMS: duration),
                 durationMS: duration
             )
         }
@@ -665,9 +776,6 @@ public final class ProbeEngine: @unchecked Sendable {
         let search = await searchContextWindow(state: state)
         if let value = search.value {
             state.recordDeclaredContext(value, evidence: .liveProbe)
-            // If the search stopped at the configured ceiling the real window is
-            // at least this large, which is a different statement from an exact
-            // measurement.
             let hitCeiling = value >= state.plan.contextSearchUpperBound
             let prefix = hitCeiling ? "≥" : "≈"
             return ProbeOutcome(
@@ -684,7 +792,7 @@ public final class ProbeEngine: @unchecked Sendable {
                 durationMS: Date().timeIntervalSince(started) * 1000
             )
         }
-        let failure = search.failure ?? ProbeFailure(category: .unknown, message: "Context window could not be measured.")
+        let failure = search.failure ?? ProbeFailure(category: .unknown, message: L10n.pick(zh: "未能测得上下文窗口。", en: "Context window could not be measured."))
         return ProbeOutcome(
             kind: .contextWindow,
             status: .warning,
@@ -701,14 +809,29 @@ public final class ProbeEngine: @unchecked Sendable {
         var inputTokens = 0
         var best: Int?
         var lastFailure: ProbeFailure?
+        let minOutput = state.endpoint.wireAPI == .openAIResponses ? 16 : 1
 
         for _ in 0..<12 {
+            if state.isCancelled || Task.isCancelled { break }
             if low > high { break }
-            let mid = low + (high - low) / 2
+            let mid = (low + high) / 2
+            // Respect the overall token budget before firing large payload probes.
+            if state.spentTokens + mid > state.plan.tokenBudget {
+                if best == nil {
+                    lastFailure = ProbeFailure(
+                        category: .unknown,
+                        message: L10n.pick(
+                            zh: "剩余 token 预算不足以测试 \(mid.formattedTokens) tokens。",
+                            en: "Remaining token budget is too small to test \(mid.formattedTokens) tokens."
+                        )
+                    )
+                }
+                break
+            }
             let filler = TokenEstimator.filler(tokens: mid)
             let request = ChatRequest(
                 messages: [.user(filler + "\nReply with the single word: ok")],
-                maxOutputTokens: 1,
+                maxOutputTokens: minOutput,
                 temperature: 0,
                 stream: false
             )
@@ -720,7 +843,10 @@ public final class ProbeEngine: @unchecked Sendable {
                 low = mid + 1
             case .failure(let failure, _):
                 lastFailure = failure
-                if failure.category == .contextOverflow || failure.httpStatus == 400 || failure.httpStatus == 413 {
+                if let declared = state.declaredContextWindow {
+                    return (declared, probes, inputTokens, nil)
+                }
+                if failure.category == .contextOverflow || failure.httpStatus == 413 {
                     high = mid - 1
                 } else {
                     return (best, probes, inputTokens, failure)
@@ -782,11 +908,23 @@ public final class ProbeEngine: @unchecked Sendable {
     private func runReasoningProbe(state: RunState) async -> ProbeOutcome {
         let started = Date()
         var extra: [String: Any] = [:]
+        var maxTokens = 256
+        var temperature: Double? = 0
+        let loweredModel = state.effectiveModel.lowercased()
+
         switch state.endpoint.wireAPI {
         case .openAIChat, .openAIResponses:
             extra["reasoning_effort"] = "low"
+            if loweredModel.hasPrefix("o1") || loweredModel.hasPrefix("o3") || loweredModel.hasPrefix("o4")
+                || loweredModel.hasPrefix("gpt-5") || loweredModel.contains("gpt-5")
+                || loweredModel.contains("/o1") || loweredModel.contains("/o3") || loweredModel.contains("/o4") {
+                temperature = nil
+            }
         case .anthropicMessages:
+            // Anthropic requires `max_tokens > thinking.budget_tokens` and disallows `temperature: 0`.
             extra["thinking"] = ["type": "enabled", "budget_tokens": 1_024]
+            maxTokens = 1_536
+            temperature = nil
         case .googleGemini:
             extra["generationConfig"] = ["thinkingConfig": ["thinkingBudget": 128]]
         case .ollamaChat:
@@ -794,8 +932,8 @@ public final class ProbeEngine: @unchecked Sendable {
         }
         let request = ChatRequest(
             messages: [.user(ProbePrompts.reasoning)],
-            maxOutputTokens: 256,
-            temperature: 0,
+            maxOutputTokens: maxTokens,
+            temperature: temperature,
             stream: false,
             extraBody: extra
         )
@@ -817,7 +955,7 @@ public final class ProbeEngine: @unchecked Sendable {
                 durationMS: duration
             )
         case .success(let response, let duration):
-            let producedReasoning = !response.reasoning.isEmpty
+            let producedReasoning = !response.reasoning.isEmpty || response.usage.reasoningTokens > 0
             state.findings[.reasoning] = CapabilityFinding(
                 capability: .reasoning,
                 level: producedReasoning ? .supported : .partial,
@@ -843,25 +981,72 @@ public final class ProbeEngine: @unchecked Sendable {
 
     private func runEmbeddingsProbe(state: RunState) async -> ProbeOutcome {
         let started = Date()
-        let url = URLTools.applying(
-            queryItems: state.resolved.queryItems,
-            to: URLTools.join(base: state.resolved.baseURL, path: "/embeddings", ensureV1: true)
-        )
-        guard let body = try? JSONBody.data(["model": state.endpoint.model, "input": "probe"]) else {
+        if state.endpoint.wireAPI == .anthropicMessages {
+            state.findings[.embeddings] = CapabilityFinding(
+                capability: .embeddings,
+                level: .unsupported,
+                evidence: .config,
+                detail: "Anthropic Messages API does not provide an embeddings endpoint."
+            )
+            return ProbeOutcome(
+                kind: .embeddings,
+                status: .skipped,
+                summary: L10n.pick(zh: "Anthropic Messages 协议不提供向量接口。", en: "Anthropic Messages API has no embeddings route.")
+            )
+        }
+
+        let url: URL
+        let payloadBody: [String: Any]
+        if state.endpoint.wireAPI == .googleGemini {
+            let encodedModel = URLTools.encodePathComponent(state.effectiveModel)
+            url = URLTools.applying(
+                queryItems: state.resolved.queryItems,
+                to: URLTools.join(base: state.resolved.baseURL, path: "/models/\(encodedModel):embedContent")
+            )
+            payloadBody = ["content": ["parts": [["text": "probe"]]]]
+        } else {
+            url = URLTools.applying(
+                queryItems: state.resolved.queryItems,
+                to: URLTools.join(base: state.resolved.baseURL, path: "/embeddings", ensureV1: true)
+            )
+            payloadBody = ["model": state.effectiveModel, "input": "probe"]
+        }
+
+        guard let body = try? JSONBody.data(payloadBody) else {
             return ProbeOutcome(kind: .embeddings, status: .skipped, summary: L10n.pick(zh: "请求无法编码。", en: "Could not encode the request."))
         }
         do {
-            let payload = try await client.send(HTTPRequestSpec(url: url, method: "POST", headers: state.resolved.headers, body: body, timeout: 30))
+            let payload = try await client.send(HTTPRequestSpec(url: url, method: "POST", headers: state.resolved.headers, body: body, timeout: state.plan.requestTimeout))
             let duration = Date().timeIntervalSince(started) * 1000
-            if payload.isSuccess, let object = JSONBody.object(payload.body), let data = object["data"] as? [[String: Any]], !data.isEmpty {
-                state.findings[.embeddings] = CapabilityFinding(capability: .embeddings, level: .supported, evidence: .liveProbe, detail: "Embeddings route returned a vector.")
-                return ProbeOutcome(kind: .embeddings, status: .passed, summary: L10n.pick(zh: "返回了向量。", en: "Vector returned."), metrics: ProbeMetrics(requests: 1, totalDurationMS: duration), durationMS: duration)
+            if payload.isSuccess, let object = JSONBody.object(payload.body) {
+                let openAIHasVector = (object["data"] as? [[String: Any]])?.isEmpty == false
+                let geminiHasVector = (object["embedding"] as? [String: Any])?["values"] != nil
+                if openAIHasVector || geminiHasVector {
+                    state.findings[.embeddings] = CapabilityFinding(capability: .embeddings, level: .supported, evidence: .liveProbe, detail: "Embeddings route returned a vector.")
+                    return ProbeOutcome(kind: .embeddings, status: .passed, summary: L10n.pick(zh: "返回了向量。", en: "Vector returned."), metrics: ProbeMetrics(requests: 1, totalDurationMS: duration), durationMS: duration)
+                }
             }
-            let classified = ErrorClassifier.classify(status: payload.status, body: payload.body, headers: payload.headers)
-            state.findings[.embeddings] = CapabilityFinding(capability: .embeddings, level: .unsupported, evidence: .liveProbe, detail: classified.failure.message)
-            return ProbeOutcome(kind: .embeddings, status: .unsupported, summary: classified.failure.message, failure: classified.failure, durationMS: duration)
+            let classified = ErrorClassifier.classify(status: payload.status, body: payload.body, headers: payload.headers, knownSecrets: state.knownSecrets)
+            let isUnsupported = classified.failure.category == .unsupportedCapability
+                || classified.failure.category == .modelNotFound
+                || payload.status == 404
+                || payload.status == 405
+                || payload.status == 501
+            state.findings[.embeddings] = CapabilityFinding(
+                capability: .embeddings,
+                level: isUnsupported ? .unsupported : .unknown,
+                evidence: .liveProbe,
+                detail: classified.failure.message
+            )
+            return ProbeOutcome(
+                kind: .embeddings,
+                status: isUnsupported ? .unsupported : .warning,
+                summary: classified.failure.message,
+                failure: classified.failure,
+                durationMS: duration
+            )
         } catch {
-            let failure = Self.failure(from: error)
+            let failure = Self.failure(from: error, knownSecrets: state.knownSecrets)
             state.findings[.embeddings] = CapabilityFinding(capability: .embeddings, level: .unknown, evidence: .liveProbe, detail: failure.message)
             return ProbeOutcome(kind: .embeddings, status: .warning, summary: failure.message, failure: failure, durationMS: Date().timeIntervalSince(started) * 1000)
         }
@@ -875,23 +1060,31 @@ public final class ProbeEngine: @unchecked Sendable {
     }
 
     private func callChat(_ request: ChatRequest, state: RunState) async -> ChatCallResult {
+        if state.isCancelled || Task.isCancelled {
+            return .failure(ProbeFailure(category: .cancelled, message: L10n.pick(zh: "已取消。", en: "Cancelled.")), 0)
+        }
         let started = Date()
-        guard let spec = try? state.adapter.chatRequest(request, resolved: state.resolved) else {
+        guard var spec = try? state.adapter.chatRequest(request, resolved: state.resolved) else {
             return .failure(ProbeFailure(category: .invalidRequest, message: "Could not build the request for this wire API."), 0)
         }
+        spec.timeout = state.plan.requestTimeout
         do {
             let payload = try await client.send(spec)
             let duration = Date().timeIntervalSince(started) * 1000
             if payload.isSuccess {
                 do {
-                    let response = try state.adapter.decodeChat(payload)
-                    state.charge(response.usage.total)
+                    var response = try state.adapter.decodeChat(payload)
+                    response.rawJSON = Redactor.scrub(response.rawJSON, knownSecrets: state.knownSecrets)
+                    let charged = response.usage.total > 0
+                        ? response.usage.total
+                        : TokenEstimator.estimate(request.messages.map(\.text).joined()) + TokenEstimator.estimate(response.text + response.reasoning)
+                    state.charge(charged)
                     return .success(response, duration)
                 } catch {
-                    return .failure(Self.failure(from: error), duration)
+                    return .failure(Self.failure(from: error, knownSecrets: state.knownSecrets), duration)
                 }
             }
-            let classified = ErrorClassifier.classify(status: payload.status, body: payload.body, headers: payload.headers)
+            let classified = ErrorClassifier.classify(status: payload.status, body: payload.body, headers: payload.headers, knownSecrets: state.knownSecrets)
             if let limit = classified.extractedLimit {
                 switch classified.extractedLimitKind {
                 case .maxOutputTokens: state.recordDeclaredMaxOutput(limit, evidence: .liveProbe)
@@ -901,7 +1094,7 @@ public final class ProbeEngine: @unchecked Sendable {
             }
             return .failure(classified.failure, duration)
         } catch {
-            return .failure(Self.failure(from: error), Date().timeIntervalSince(started) * 1000)
+            return .failure(Self.failure(from: error, knownSecrets: state.knownSecrets), Date().timeIntervalSince(started) * 1000)
         }
     }
 
@@ -915,76 +1108,107 @@ public final class ProbeEngine: @unchecked Sendable {
         var totalMS: Double?
         var tokensPerSecond: Double?
         var failure: ProbeFailure?
-        /// The server ignored `stream: true` and returned one JSON body.
         var respondedAsSingleBlock = false
-        /// Any incremental token arrived, text or reasoning.
         var receivedDelta = false
     }
 
     private func streamChat(_ request: ChatRequest, state: RunState) async -> StreamResult {
         var result = StreamResult()
-        guard let spec = try? state.adapter.chatRequest(request, resolved: state.resolved) else {
+        if state.isCancelled || Task.isCancelled {
+            result.failure = ProbeFailure(category: .cancelled, message: L10n.pick(zh: "已取消。", en: "Cancelled."))
+            return result
+        }
+        guard var spec = try? state.adapter.chatRequest(request, resolved: state.resolved) else {
             result.failure = ProbeFailure(category: .invalidRequest, message: "Could not build the streaming request.")
             return result
         }
+        spec.timeout = state.plan.requestTimeout
         let stream = client.stream(spec)
+        state.registerStream(stream)
+        defer { state.unregisterStream() }
+
         var sse = SSEDecoder()
         let decoder = state.adapter.makeStreamDecoder()
         var toolAccumulator: [Int: ToolCall] = [:]
-        var textChunks: [(String, Double)] = []
         var raw = Data()
         let started = Date()
 
+        func handleDecoded(_ decoded: StreamEvent) {
+            switch decoded {
+            case .textDelta(let delta):
+                result.receivedDelta = true
+                result.text += delta
+            case .reasoningDelta(let delta):
+                result.receivedDelta = true
+                result.reasoning += delta
+            case .toolCallDelta(let index, let id, let name, let fragment):
+                var call = toolAccumulator[index] ?? ToolCall(id: id, name: name ?? "", argumentsJSON: "")
+                if let id { call.id = id }
+                if let name, !name.isEmpty { call.name = name }
+                if let fragment { call.argumentsJSON += fragment }
+                toolAccumulator[index] = call
+            case .usage(let usage):
+                result.usage = usage
+            case .error(let message):
+                result.failure = ProbeFailure(category: .unknown, message: Redactor.scrub(message, knownSecrets: state.knownSecrets))
+            case .completed(let reason):
+                result.finishReason = reason
+            }
+        }
+
         do {
-            for try await chunk in stream.chunks {
-                raw.append(chunk.data)
-                for event in sse.ingest(chunk.data) {
-                    for decoded in decoder.consume(event) {
-                        switch decoded {
-                        case .textDelta(let delta):
-                            if result.ttftMS == nil { result.ttftMS = chunk.elapsedMS }
-                            result.receivedDelta = true
-                            result.text += delta
-                            textChunks.append((delta, chunk.elapsedMS))
-                        case .reasoningDelta(let delta):
-                            if result.ttftMS == nil { result.ttftMS = chunk.elapsedMS }
-                            result.receivedDelta = true
-                            result.reasoning += delta
-                        case .toolCallDelta(let index, let id, let name, let fragment):
-                            var call = toolAccumulator[index] ?? ToolCall(id: id, name: name ?? "", argumentsJSON: "")
-                            if let id { call.id = id }
-                            if let name, !name.isEmpty { call.name = name }
-                            if let fragment { call.argumentsJSON += fragment }
-                            toolAccumulator[index] = call
-                        case .usage(let usage):
-                            result.usage = usage
-                        case .completed(let reason):
-                            result.finishReason = reason
+            try await withTaskCancellationHandler {
+                for try await chunk in stream.chunks {
+                    if state.isCancelled || Task.isCancelled {
+                        stream.cancel()
+                        throw CancellationError()
+                    }
+                    if raw.count < 512 * 1024 {
+                        raw.append(chunk.data.prefix(512 * 1024 - raw.count))
+                    }
+                    for event in sse.ingest(chunk.data) {
+                        for decoded in decoder.consume(event) {
+                            if result.ttftMS == nil {
+                                switch decoded {
+                                case .textDelta, .reasoningDelta:
+                                    result.ttftMS = chunk.elapsedMS
+                                default:
+                                    break
+                                }
+                            }
+                            handleDecoded(decoded)
                         }
                     }
                 }
+            } onCancel: {
+                stream.cancel()
             }
-            for decoded in decoder.finish() {
-                switch decoded {
-                case .usage(let usage): result.usage = usage
-                case .completed(let reason): result.finishReason = reason
-                case .textDelta(let delta): result.text += delta
-                default: break
+            for event in sse.flush() {
+                for decoded in decoder.consume(event) {
+                    handleDecoded(decoded)
                 }
             }
+            for decoded in decoder.finish() {
+                handleDecoded(decoded)
+            }
         } catch {
-            result.failure = Self.failure(from: error)
-            if !result.text.isEmpty { result.failure = nil }
-            if result.failure != nil { return result }
+            result.failure = Self.failure(from: error, knownSecrets: state.knownSecrets)
+            if result.failure != nil {
+                let outputEstimate = TokenEstimator.estimate(result.text + result.reasoning)
+                if outputEstimate > 0 {
+                    let inputEst = max(1, TokenEstimator.estimate(ProbePrompts.streaming))
+                    state.charge(inputEst + outputEstimate)
+                }
+                return result
+            }
         }
 
-        result.totalMS = Date().timeIntervalSince(started) * 1000
+        let summary = await stream.summary()
+        result.totalMS = summary?.totalMS ?? (Date().timeIntervalSince(started) * 1000)
         result.toolCalls = toolAccumulator.keys.sorted().compactMap { toolAccumulator[$0] }
 
         // Some servers accept `stream: true` but answer with a single JSON body.
-        // Decode it so the probe reports a truthful "streaming ignored" result
-        // instead of an empty response.
-        if result.text.isEmpty, !raw.isEmpty, result.toolCalls.isEmpty,
+        if result.text.isEmpty, !raw.isEmpty, result.toolCalls.isEmpty, result.failure == nil,
            let decoded = try? state.adapter.decodeChat(HTTPResponsePayload(status: 200, headers: [:], body: raw, durationMS: result.totalMS ?? 0)),
            !decoded.text.isEmpty || !decoded.toolCalls.isEmpty {
             result.text = decoded.text
@@ -997,7 +1221,7 @@ public final class ProbeEngine: @unchecked Sendable {
 
         let outputTokens = result.usage.outputTokens > 0
             ? result.usage.outputTokens
-            : max(1, TokenEstimator.estimate(result.text + result.reasoning))
+            : TokenEstimator.estimate(result.text + result.reasoning)
         let authoritative = result.usage.outputTokens > 0
         if !authoritative {
             result.usage = UsageReport(
@@ -1008,14 +1232,12 @@ public final class ProbeEngine: @unchecked Sendable {
         }
         state.charge(result.usage.total)
 
-        if let ttft = result.ttftMS, let total = result.totalMS, total > ttft {
+        if outputTokens >= 2, let ttft = result.ttftMS, let total = result.totalMS, total > ttft {
             let generationSeconds = (total - ttft) / 1000
-            if generationSeconds > 0 {
-                result.tokensPerSecond = Double(max(1, outputTokens - 1)) / generationSeconds
+            if generationSeconds > 0.01 {
+                result.tokensPerSecond = Double(outputTokens - 1) / generationSeconds
             }
         }
-        // Without a first-delta timestamp there is no honest throughput number,
-        // so the probe leaves it empty rather than inventing one.
         return result
     }
 
@@ -1029,47 +1251,94 @@ public final class ProbeEngine: @unchecked Sendable {
     /// stream is cancelled as soon as the first byte arrives, so no completion
     /// tokens are generated.
     private func validationRequest(_ spec: HTTPRequestSpec, state: RunState) async -> ValidationResult {
-        let stream = client.stream(spec)
+        if state.isCancelled || Task.isCancelled {
+            return ValidationResult(accepted: false, answer: nil, failure: ProbeFailure(category: .cancelled, message: L10n.pick(zh: "已取消。", en: "Cancelled.")))
+        }
+        var adjusted = spec
+        adjusted.timeout = state.plan.requestTimeout
+        let stream = client.stream(adjusted)
+        state.registerStream(stream)
+        defer { state.unregisterStream() }
         do {
-            for try await _ in stream.chunks {
-                stream.cancel()
+            return try await withTaskCancellationHandler {
+                for try await _ in stream.chunks {
+                    stream.cancel()
+                    return ValidationResult(accepted: true, answer: nil, failure: nil)
+                }
                 return ValidationResult(accepted: true, answer: nil, failure: nil)
+            } onCancel: {
+                stream.cancel()
             }
         } catch let error as HTTPStreamBodyError {
-            let classified = ErrorClassifier.classify(status: error.summary.status, body: error.body, headers: error.summary.headers)
+            let classified = ErrorClassifier.classify(status: error.summary.status, body: error.body, headers: error.summary.headers, knownSecrets: state.knownSecrets)
             if let limit = classified.extractedLimit {
                 let kind: LimitQueryKind = classified.extractedLimitKind == .maxOutputTokens ? .maxOutputTokens : .contextWindow
                 return ValidationResult(accepted: false, answer: LimitQueryAnswer(kind: kind, value: limit, message: classified.failure.message), failure: classified.failure)
             }
             return ValidationResult(accepted: false, answer: nil, failure: classified.failure)
         } catch {
-            return ValidationResult(accepted: false, answer: nil, failure: Self.failure(from: error))
+            return ValidationResult(accepted: false, answer: nil, failure: Self.failure(from: error, knownSecrets: state.knownSecrets))
         }
-        return ValidationResult(accepted: true, answer: nil, failure: nil)
     }
 
     // MARK: - Failure translation
 
-    static func failure(from error: Error) -> ProbeFailure {
-        if let clientError = error as? HTTPClientError { return clientError.failure }
+    static func failure(from error: Error, knownSecrets: [String] = []) -> ProbeFailure {
+        if error is CancellationError {
+            return ProbeFailure(category: .cancelled, message: L10n.pick(zh: "已取消。", en: "Cancelled."))
+        }
+        if let clientError = error as? HTTPClientError {
+            var f = clientError.failure
+            f.message = Redactor.scrub(f.message, knownSecrets: knownSecrets)
+            return f
+        }
         if let bodyError = error as? HTTPStreamBodyError {
-            return ErrorClassifier.classify(status: bodyError.summary.status, body: bodyError.body, headers: bodyError.summary.headers).failure
+            return ErrorClassifier.classify(status: bodyError.summary.status, body: bodyError.body, headers: bodyError.summary.headers, knownSecrets: knownSecrets).failure
         }
         if let adapterError = error as? AdapterError {
-            return ProbeFailure(category: .decoding, message: adapterError.displayMessage)
+            return ProbeFailure(category: .decoding, message: Redactor.scrub(adapterError.displayMessage, knownSecrets: knownSecrets))
         }
-        if let urlError = error as? URLError { return HTTPClientError.transport(urlError).failure }
-        return ProbeFailure(category: .unknown, message: error.localizedDescription)
+        if let urlError = error as? URLError {
+            if urlError.code == .cancelled {
+                return ProbeFailure(category: .cancelled, message: L10n.pick(zh: "已取消。", en: "Cancelled."))
+            }
+            return HTTPClientError.transport(urlError).failure
+        }
+        return ProbeFailure(category: .unknown, message: Redactor.scrub(error.localizedDescription, knownSecrets: knownSecrets))
+    }
+
+    static func structuredPayloadText(from response: ChatResponse) -> String {
+        let trimmed = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return response.text }
+        if let tool = response.toolCalls.first(where: { $0.name == "emit_structured_result" }) {
+            return tool.argumentsJSON
+        }
+        return response.text
+    }
+
+    static func isJSONObject(_ text: String) -> Bool {
+        let stripped = stripMarkdownCodeFence(text)
+        guard let data = stripped.data(using: .utf8),
+              (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] != nil else { return false }
+        return true
     }
 
     static func isValidStructuredPayload(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let stripped = trimmed.hasPrefix("```")
-            ? trimmed.split(separator: "\n").dropFirst().dropLast().joined(separator: "\n")
-            : trimmed
+        let stripped = stripMarkdownCodeFence(text)
         guard let data = stripped.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
         return object["status"] != nil && object["value"] != nil
+    }
+
+    private static func stripMarkdownCodeFence(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("```") else { return trimmed }
+        var lines = trimmed.components(separatedBy: .newlines)
+        if !lines.isEmpty { lines.removeFirst() }
+        if let last = lines.last, last.trimmingCharacters(in: .whitespaces) == "```" {
+            lines.removeLast()
+        }
+        return lines.joined(separator: "\n")
     }
 }
 
@@ -1081,6 +1350,7 @@ private final class RunState: @unchecked Sendable {
     let adapter: ProviderAdapter
     let plan: ProbePlan
     let progress: (@Sendable (ProbeProgress) -> Void)?
+    let knownSecrets: [String]
 
     var outcomes: [ProbeOutcome] = []
     var findings: [Capability: CapabilityFinding] = [:]
@@ -1089,11 +1359,24 @@ private final class RunState: @unchecked Sendable {
     var totalSteps = 0
     var catalog: [ModelCatalogEntry] = []
     var metadata: ModelCatalogEntry?
-    /// The model id the upstream actually accepts, when it differs from config.
     var canonicalModel: String?
     var declaredContextWindow: Int?
     var declaredMaxOutputTokens: Int?
-    var isCancelled = false
+
+    private let lock = NSLock()
+    private var _isCancelled = false
+    private var activeStream: HTTPStream?
+
+    var isCancelled: Bool {
+        lock.lock()
+        let val = _isCancelled
+        lock.unlock()
+        return val
+    }
+
+    var effectiveModel: String {
+        canonicalModel ?? endpoint.model
+    }
 
     init(
         endpoint: ProbeEndpoint,
@@ -1108,35 +1391,61 @@ private final class RunState: @unchecked Sendable {
         self.adapter = adapter
         self.plan = plan
         self.progress = progress
+
+        var secrets: [String] = []
+        if let secret = resolved.secret { secrets.append(secret) }
+        secrets.append(contentsOf: endpoint.extraHeaders.values)
+        secrets.append(contentsOf: endpoint.auth.extraHeaders.values)
+        self.knownSecrets = secrets
+
         self.declaredContextWindow = endpoint.declaredContextWindow
         self.declaredMaxOutputTokens = endpoint.declaredMaxOutputTokens
         if let cache {
             for (capability, finding) in cache.findings(for: endpoint) {
-                // Cached values only fill gaps; a live probe always overwrites them.
                 findings[capability] = CapabilityFinding(
                     capability: finding.capability,
                     level: finding.level,
                     evidence: finding.evidence,
-                    detail: finding.detail.map { $0 + " (cached)" },
+                    detail: finding.detail.map { $0.hasSuffix(" (cached)") ? $0 : $0 + " (cached)" },
                     tokenCost: 0
                 )
             }
         }
     }
 
+    func registerStream(_ stream: HTTPStream) {
+        lock.lock()
+        let alreadyCancelled = _isCancelled
+        activeStream = stream
+        lock.unlock()
+        if alreadyCancelled { stream.cancel() }
+    }
+
+    func unregisterStream() {
+        lock.lock()
+        activeStream = nil
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        _isCancelled = true
+        let stream = activeStream
+        lock.unlock()
+        stream?.cancel()
+    }
+
     func charge(_ tokens: Int) {
         spentTokens += max(0, tokens)
     }
 
-    func record(_ outcome: ProbeOutcome, countsAsStep: Bool = true) {
+    func record(_ outcome: ProbeOutcome) {
         outcomes.append(outcome)
         for finding in outcome.findings { findings[finding.capability] = finding }
-        charge(outcome.metrics.totalTokens)
     }
 
     func recordDeclaredContext(_ value: Int, evidence: EvidenceKind) {
         declaredContextWindow = declaredContextWindow ?? value
-        // Only upgrade: a stronger answer already on file is never downgraded.
         if let existing = findings[.chat], existing.level.rank >= SupportLevel.supported.rank { return }
         findings[.chat] = CapabilityFinding(
             capability: .chat,
@@ -1168,9 +1477,9 @@ private final class RunState: @unchecked Sendable {
     }
 
     func verdict() -> HealthVerdict {
+        if isCancelled && outcomes.isEmpty { return .unknown }
         let connectivity = outcomes.first { $0.kind == .connectivity }
         if let connectivity, connectivity.status == .failed { return .unhealthy }
-        if connectivity == nil { return .unknown }
         let chat = outcomes.first { $0.kind == .chat }
         if let chat, chat.status == .failed { return .unhealthy }
         let hardFailures = outcomes.filter { $0.status == .failed }
@@ -1179,6 +1488,10 @@ private final class RunState: @unchecked Sendable {
             return isAuth ? .unhealthy : .degraded
         }
         if let chat, chat.status == .warning { return .degraded }
+        if let connectivity, connectivity.status == .passed, outcomes.count <= 2 {
+            // Free plan or connectivity-only plan passed connectivity without hard failures.
+            return .healthy
+        }
         let found = findings.values.contains { $0.level == .supported }
         return found ? .healthy : .unknown
     }
@@ -1188,7 +1501,7 @@ private final class RunState: @unchecked Sendable {
 
 public enum ModelCatalogIndex {
     /// Matches a configured model id against catalog entries, tolerating the
-    /// `provider/model` prefixes that aggregators add.
+    /// `provider/model` prefixes and `:free`/`[1M]` suffixes that aggregators add.
     public static func match(model: String, in catalog: [ModelCatalogEntry]) -> ModelCatalogEntry? {
         if catalog.isEmpty { return nil }
         let target = model.lowercased()
@@ -1197,13 +1510,17 @@ public enum ModelCatalogIndex {
         if let prefix = catalog.first(where: { target.hasSuffix("/" + $0.id.lowercased()) }) { return prefix }
         let stripped = target.split(separator: "/").last.map(String.init) ?? target
         if let byStem = catalog.first(where: { $0.id.lowercased() == stripped }) { return byStem }
-        // Strip common decorations such as `[1M]` or `:free`.
-        let decorated = target.split(separator: "[").first.map(String.init) ?? target
+        // Strip common decorations such as `[1M]` or `:free` for exact stem matching.
+        let decorated = stripped.split(separator: "[").first.map(String.init) ?? stripped
         let colonStripped = decorated.split(separator: ":").first.map(String.init) ?? decorated
-        if let byDecoration = catalog.first(where: {
-            $0.id.lowercased().hasPrefix(colonStripped) || colonStripped.hasPrefix($0.id.lowercased())
-        }), colonStripped.count >= 4 {
-            return byDecoration
+        if !colonStripped.isEmpty {
+            if let byDecoration = catalog.first(where: {
+                let entryID = $0.id.lowercased()
+                let entryStem = entryID.split(separator: "/").last.map(String.init) ?? entryID
+                return entryID == colonStripped || entryStem == colonStripped
+            }) {
+                return byDecoration
+            }
         }
         return nil
     }

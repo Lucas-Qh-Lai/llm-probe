@@ -84,7 +84,8 @@ is_text() {
   esac
 }
 
-for file in $FILES; do
+while IFS= read -r file; do
+  [ -z "$file" ] && continue
   case "$file" in
     # The self check and this script necessarily contain fake credentials.
     Sources/LLMProbeCore/Support/Redactor.swift|Sources/LLMProbeCore/Support/SelfTest.swift|scripts/check_privacy.sh) skip_secrets=1 ;;
@@ -114,7 +115,7 @@ for file in $FILES; do
       report "$file" "-" "contains this machine's path/identity: $pattern"
     fi
   done
-done
+done <<< "$FILES"
 
 # 4. Artefacts that must never be committed.
 for forbidden in state.json; do

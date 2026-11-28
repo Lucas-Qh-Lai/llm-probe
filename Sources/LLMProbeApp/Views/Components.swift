@@ -93,6 +93,7 @@ struct StatCard: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(.separator.opacity(0.5), lineWidth: 0.5)
         )
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -130,6 +131,7 @@ struct CapabilityChip: View {
                 .strokeBorder(level.color.opacity(0.22), lineWidth: 0.5)
         )
         .help(detail ?? level.localizedName)
+        .accessibilityElement(children: .combine)
     }
 
     private func evidenceLabel(_ evidence: EvidenceKind) -> String {
@@ -198,7 +200,7 @@ struct ProbeRow: View {
                                 .foregroundStyle(.tertiary)
                         }
                     }
-                    Text(outcome.summary)
+                    Text(Redactor.scrub(outcome.summary))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -220,6 +222,7 @@ struct ProbeRow: View {
 
 struct ProviderBadge: View {
     let endpoint: ProbeEndpoint
+    var language: AppLanguage = LanguageSettings.shared.preference
 
     var body: some View {
         HStack(spacing: 6) {
@@ -241,6 +244,13 @@ struct ProviderBadge: View {
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
                     .background(.quaternary, in: Capsule())
+            }
+            if !endpoint.enabled {
+                Text(L10n.t("已停用", "Disabled"))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.orange.opacity(0.16), in: Capsule())
+                    .foregroundStyle(.orange)
             }
         }
         .font(.caption2.weight(.medium))

@@ -638,5 +638,141 @@ public enum SelfTest {
             }
             return nil
         },
+        Check(name: "redactor.sk-ant-and-url-and-unquoted") {
+            let text = "key1=sk-ant-secret123456 url=https://user:pass999@api.test/v1?key=AIzaSecretKey123456789012 header: x-api-key: customval999"
+            let scrubbed = Redactor.scrub(text, knownSecrets: ["customval999", "custom"])
+            if scrubbed.contains("sk-ant-secret123456") || !scrubbed.contains("sk-ant-…") {
+                return "sk-ant- prefix was lost or leaked: \(scrubbed)"
+            }
+            if scrubbed.contains("pass999") || scrubbed.contains("AIzaSecretKey") || scrubbed.contains("customval999") {
+                return "URL or unquoted credential leaked: \(scrubbed)"
+            }
+            return nil
+        },
+        Check(name: "sse.split-utf8-crlf-and-flush") {
+            var decoder = SSEDecoder()
+            let full = Array("data: 你好\r\ndata: 世界\r\n\r\ndata: tail".utf8)
+            let chunk1 = Data(full[0..<10])
+            let chunk2 = Data(full[10..<14])
+            let chunk3 = Data(full[14...])
+            var events = decoder.ingest(chunk1)
+            events.append(contentsOf: decoder.ingest(chunk2))
+            events.append(contentsOf: decoder.ingest(chunk3))
+            events.append(contentsOf: decoder.flush())
+            if events.count != 2 { return "expected 2 events after flush, got \(events.count)" }
+            if events[0].data != "你好\n世界" { return "split UTF-8/CRLF corrupted event 0: \(events[0].data)" }
+            if events[1].data != "tail" { return "flush did not emit trailing event: \(events[1].data)" }
+            return nil
+        },
+        Check(name: "classifier.max-output-ranges-and-budget") {
+            let respErr = Data(#"{"error":{"message":"max_output_tokens must be between 1 and 8192"}}"#.utf8)
+            let c1 = ErrorClassifier.classify(status: 400, body: respErr)
+            if !c1.isValidationOnly || c1.extractedLimit != 8192 || c1.extractedLimitKind != .maxOutputTokens {
+                return "failed to extract max_output_tokens upper bound: \(String(describing: c1.extractedLimit))"
+            }
+            let oneM = Data(#"{"error":{"message":"context window limit is 1M tokens"}}"#.utf8)
+            let c2 = ErrorClassifier.classify(status: 400, body: oneM)
+            if c2.extractedLimit != 1_000_000 {
+                return "failed to parse 1M suffix: \(String(describing: c2.extractedLimit))"
+            }
+            let thinkingErr = Data(#"{"error":{"message":"thinking.budget_tokens must be less than max_tokens"}}"#.utf8)
+            let c3 = ErrorClassifier.classify(status: 400, body: thinkingErr)
+            if c3.failure.category == .quotaExceeded {
+                return "thinking.budget_tokens was misclassified as quotaExceeded"
+            }
+            return nil
+        },
+        Check(name: "toml.array-of-tables-escapes-and-underscores") {
+            let sample = """
+            window = 128_000
+            escaped = "a=\\"b\\" # kept"
+            tags = [
+              "first",
+              "second"
+            ]
+
+            [[items]]
+            name = "one"
+
+            [[items]]
+            name = "two"
+            """
+            let parsed = MiniTOML.parse(sample)
+            if parsed["window"] as? Int != 128_000 { return "numeric underscore failed" }
+            if parsed["escaped"] as? String != #"a="b" # kept"# { return "escaped quote failed: \(String(describing: parsed["escaped"]))" }
+            if (parsed["tags"] as? [Any])?.count != 2 { return "multiline array failed" }
+            guard let items = parsed["items"] as? [[String: Any]], items.count == 2,
+                  items[1]["name"] as? String == "two" else {
+                return "array of tables [[items]] failed"
+            }
+            return nil
+        },
+        Check(name: "jsonc.trailing-comma-before-comment") {
+            let text = """
+            {"a": 1, // comment
+            "b": [1, 2, /* c */],}
+            """
+            guard let parsed = MiniJSONC.parse(text), parsed["a"] as? Int == 1 else {
+                return "JSONC trailing comma before comment failed"
+            }
+            return nil
+        },
+        Check(name: "yaml.flow-map-and-url-in-sequence") {
+            let text = """
+            inline: { api: openai, model: demo }
+            urls:
+              - https://api.example.com/v1
+              - ollama/qwen3:8b
+            """
+            guard let parsed = MiniYAML.parse(text),
+                  let inline = parsed["inline"] as? [String: Any],
+                  inline["api"] as? String == "openai",
+                  let urls = parsed["urls"] as? [Any],
+                  urls.first as? String == "https://api.example.com/v1",
+                  urls.last as? String == "ollama/qwen3:8b" else {
+                return "YAML flow mapping or colon-in-sequence failed"
+            }
+            return nil
+        },
+        Check(name: "inference.groq-and-azure-before-openai") {
+            if ProviderInference.kind(from: "groq", baseURL: "https://api.groq.com/openai/v1") != .groq {
+                return "groq /openai/v1 was misclassified as openai"
+            }
+            if ProviderInference.kind(from: "azure", baseURL: "https://myres.openai.azure.com/openai/v1") != .azureOpenAI {
+                return "azure openai was misclassified as openai"
+            }
+            return nil
+        },
+        Check(name: "discovery.dedupe-keeps-distinct-credentials") {
+            let a = ProbeEndpoint(name: "slot-a", baseURL: "https://proxy.test/v1", model: "m", auth: AuthConfig(style: .bearer, secret: .inline("key-aaaa-1111")))
+            let b = ProbeEndpoint(name: "slot-b", baseURL: "https://proxy.test/v1", model: "m", auth: AuthConfig(style: .bearer, secret: .inline("key-bbbb-2222")))
+            let merged = DiscoveryResult.dedupe([a, b])
+            if merged.count != 2 { return "distinct credentials collapsed into \(merged.count)" }
+            return nil
+        },
+        Check(name: "providers.anthropic-slash-and-gemini-thought-and-responses-stream") {
+            let anth = AnthropicAdapter()
+            let ep = ProbeEndpoint(name: "a", provider: .anthropic, wireAPI: .anthropicMessages, baseURL: "https://api.anthropic.com/v1/", model: "claude-sonnet-4-5", auth: AuthConfig(style: .xApiKey, secret: .inline("test-key")))
+            if let resolved = try? EndpointResolver.resolve(ep),
+               let spec = try? anth.chatRequest(ChatRequest(messages: [.user("hi")]), resolved: resolved) {
+                if spec.url.path != "/v1/messages" { return "Anthropic path doubled /v1: \(spec.url.path)" }
+            } else {
+                return "Anthropic request build failed"
+            }
+            let gem = GeminiAdapter()
+            let gemBody = Data(#"{"candidates":[{"content":{"parts":[{"text":"1","thought":true},{"text":"1"}]}}]}"#.utf8)
+            if let decoded = try? gem.decodeChat(HTTPResponsePayload(status: 200, headers: [:], body: gemBody, durationMS: 1)) {
+                if decoded.text != "1" || decoded.reasoning != "1" { return "Gemini thought stripping corrupted answer text" }
+            } else {
+                return "Gemini decodeChat failed"
+            }
+            let streamDec = OpenAIStyleStreamDecoder(mode: .responses)
+            _ = streamDec.consume(SSEEvent(event: nil, data: #"{"type":"response.output_item.added","item":{"id":"fc_1","call_id":"call_1","type":"function_call","name":"echo"}}"#, id: nil, retry: nil))
+            let deltaEvents = streamDec.consume(SSEEvent(event: nil, data: #"{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"ok\":true}"}"#, id: nil, retry: nil))
+            guard case .toolCallDelta(_, _, _, let frag)? = deltaEvents.first, frag == #"{"ok":true}"# else {
+                return "Responses stream decoder failed to map item_id to call"
+            }
+            return nil
+        },
     ]
 }

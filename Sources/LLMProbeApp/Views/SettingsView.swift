@@ -3,12 +3,9 @@ import SwiftUI
 import LLMProbeCore
 
 /// The macOS Settings window (⌘,).
-///
-/// The language picker is the reason this window exists: switching it applies
-/// immediately, without a relaunch, because every view reads its strings through
-/// `L10n` while observing `AppModel`.
 struct SettingsView: View {
     @EnvironmentObject private var model: AppModel
+    @State private var confirmRemoveAll = false
 
     var body: some View {
         TabView {
@@ -19,7 +16,7 @@ struct SettingsView: View {
             about
                 .tabItem { Label(L10n.t("关于", "About"), systemImage: "info.circle") }
         }
-        .frame(width: 460, height: 420)
+        .frame(width: 480, height: 460)
     }
 
     private var general: some View {
@@ -91,10 +88,12 @@ struct SettingsView: View {
                         NSWorkspace.shared.activateFileViewerSelecting([model.stateFileURL])
                     }
                     Spacer()
-                    Button(L10n.t("清空历史", "Clear history")) { model.clearHistory() }
+                    Button(L10n.t("清空当前历史", "Clear selected history")) { model.clearHistory() }
+                        .disabled(model.history.isEmpty)
                     Button(L10n.t("移除全部端点", "Remove all endpoints"), role: .destructive) {
-                        model.removeAll()
+                        confirmRemoveAll = true
                     }
+                    .disabled(model.endpoints.isEmpty)
                 }
                 .controlSize(.small)
             } header: {
@@ -109,11 +108,19 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .confirmationDialog(
+            L10n.t("确定移除全部端点吗？", "Remove all endpoints?"),
+            isPresented: $confirmRemoveAll,
+            titleVisibility: .visible
+        ) {
+            Button(L10n.t("移除全部", "Remove all"), role: .destructive) {
+                model.removeAll()
+            }
+            Button(L10n.t("取消", "Cancel"), role: .cancel) {}
+        }
     }
 
     private var displayStatePath: String {
-        // The screenshot pipeline uses an isolated temporary state directory;
-        // show the canonical public path instead of leaking a machine temp path.
         if LaunchOptions.shared.demoDiscovery {
             return "~/Library/Application Support/LLMProbe/state.json"
         }
@@ -172,10 +179,6 @@ struct SettingsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - Project links
-
-    /// Kept in one place so the About pane, the README and the release notes
-    /// cannot drift apart.
     static let repositoryURL = URL(string: "https://github.com/Lucas-Qh-Lai/llm-probe")!
     static let sponsorsURL = URL(string: "https://github.com/sponsors/Lucas-Qh-Lai")!
     static let repositoryDisplay = "github.com/Lucas-Qh-Lai/llm-probe"

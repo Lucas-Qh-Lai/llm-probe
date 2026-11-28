@@ -448,7 +448,7 @@ sudo lsof -i -n -P | grep LLMProbe
 ```bash
 swift build                              # everything
 swift build --product llmprobe           # CLI only (fast)
-swift run llmprobe selftest              # offline self test — must stay 42/42 green
+swift run llmprobe selftest              # offline self test — must stay 51/51 green
 swift test                               # needs full Xcode; use selftest without it
 ./scripts/build_app.sh release           # build + install ~/Applications/LLMProbe.app
 ./scripts/install_cli.sh                 # install the CLI
@@ -464,7 +464,7 @@ Bug fixes, agent configuration adapters, UI/copy improvements, tests, documentat
 
 1. **Pick a concrete task** — claim an existing Issue or open one with reproduction steps and expected behavior. Report security issues through GitHub Private Vulnerability Reporting, not a public Issue.
 2. **Fork and branch** — use `fix/...`, `feature/...`, `discovery/...` or `docs/...`; do not push directly to protected branches.
-3. **Build and self-test locally** — run at least `swift build` and `swift run llmprobe selftest`. The current baseline is **42/42 green**; every new pure parsing/classification rule needs a `SelfTest.Check`.
+3. **Build and self-test locally** — run at least `swift build` and `swift run llmprobe selftest`. The current baseline is **51/51 green**; every new pure parsing/classification rule needs a `SelfTest.Check`.
 4. **Run the privacy gate** — `./scripts/check_privacy.sh` must be clean. Never commit real base URLs, model names, credentials, cookies, `state.json`, `.app` bundles or machine-specific absolute paths.
 5. **Open a Pull Request** — explain what changed, why, how it was tested and which platforms are affected. UI changes need before/after screenshots; discovery changes need fictional fixture results. PRs are checked for build, self-test, privacy, copy and regressions.
 6. **Merge and release** — maintainers review, merge, update version/docs/release notes. Releases are cumulative; old tags and releases are never deleted.
@@ -505,7 +505,7 @@ docs/images/             screenshots and app icon
 
 ### What the offline self test covers
 
-`llmprobe selftest` touches no network and no credential. Its 42 checks cover redaction, token estimation, JSONC / TOML / YAML-subset parsing (including indentless sequences), multi-agent provider/model extraction, product-name capitalization, SSE framing, endpoint de-duplication and local-host detection, wire-API inference, error classification (including limit extraction), plan budgets, capability cache precedence, state round-trip, modality coverage, bilingual/enumeration coverage, launch arguments, transport-message localization, system-language mapping, appearance-preference parsing (`--appearance`) and the English-only CLI contract.
+`llmprobe selftest` touches no network and no credential. Its 51 checks cover redaction, token estimation, JSONC / TOML / YAML-subset parsing (including indentless sequences), multi-agent provider/model extraction, product-name capitalization, SSE framing, endpoint de-duplication and local-host detection, wire-API inference, error classification (including limit extraction), plan budgets, capability cache precedence, state round-trip, modality coverage, bilingual/enumeration coverage, launch arguments, transport-message localization, system-language mapping, appearance-preference parsing (`--appearance`) and the English-only CLI contract.
 
 ---
 

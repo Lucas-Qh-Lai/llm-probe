@@ -44,7 +44,8 @@ enum AgentHarnessReaders {
                     sourceID: spec.id,
                     displayName: spec.name,
                     path: path,
-                    includeFlatEndpoint: spec.includeFlatEndpoint
+                    includeFlatEndpoint: spec.includeFlatEndpoint,
+                    environment: environment
                 )
             ))
         }
@@ -72,16 +73,16 @@ enum AgentHarnessReaders {
         ))
     }
 
-    static func qwen(environment: [String: String] = [:]) -> (endpoints: [ProbeEndpoint], source: DiscoverySource) {
+    static func qwen(environment: [String: String] = ProcessInfo.processInfo.environment) -> (endpoints: [ProbeEndpoint], source: DiscoverySource) {
         read(Spec(id: "qwen-code", name: "Qwen Code", paths: ["~/.qwen/settings.json"]), environment: environment)
     }
 
-    static func kimi(environment: [String: String] = [:]) -> (endpoints: [ProbeEndpoint], source: DiscoverySource) {
+    static func kimi(environment: [String: String] = ProcessInfo.processInfo.environment) -> (endpoints: [ProbeEndpoint], source: DiscoverySource) {
         read(Spec(id: "kimi-code", name: "Kimi Code CLI", paths: ["~/.kimi/config.toml", "~/.kimi/config.json"]), environment: environment)
     }
 
     static func deepSeekHarness(environment: [String: String] = ProcessInfo.processInfo.environment) -> (endpoints: [ProbeEndpoint], source: DiscoverySource) {
-        let home = expandHome(environment["DSH_HOME"] ?? "~/.dsh")
+        let home = expandHome((environment["DSH_HOME"].flatMap { $0.isEmpty ? nil : $0 }) ?? "~/.dsh")
         var paths = [home + "/profiles/web/cordis.patch.yml", home + "/profiles/default/cordis.patch.yml"]
         if let entries = try? FileManager.default.contentsOfDirectory(atPath: home + "/profiles") {
             for entry in entries.sorted() {
@@ -108,11 +109,11 @@ enum AgentHarnessReaders {
         ), environment: environment)
     }
 
-    static func iflow(environment: [String: String] = [:]) -> (endpoints: [ProbeEndpoint], source: DiscoverySource) {
+    static func iflow(environment: [String: String] = ProcessInfo.processInfo.environment) -> (endpoints: [ProbeEndpoint], source: DiscoverySource) {
         read(Spec(id: "iflow-cli", name: "iFlow CLI", paths: ["~/.iflow/settings.json"]), environment: environment)
     }
 
-    static func traeAgent(environment: [String: String] = [:]) -> (endpoints: [ProbeEndpoint], source: DiscoverySource) {
+    static func traeAgent(environment: [String: String] = ProcessInfo.processInfo.environment) -> (endpoints: [ProbeEndpoint], source: DiscoverySource) {
         read(Spec(
             id: "trae-agent",
             name: "Trae Agent",
@@ -126,7 +127,7 @@ enum AgentHarnessReaders {
         ), environment: environment)
     }
 
-    static func zcode(environment: [String: String] = [:]) -> (endpoints: [ProbeEndpoint], source: DiscoverySource) {
+    static func zcode(environment: [String: String] = ProcessInfo.processInfo.environment) -> (endpoints: [ProbeEndpoint], source: DiscoverySource) {
         read(Spec(
             id: "zcode",
             name: "ZCode",
@@ -189,11 +190,11 @@ enum AgentHarnessReaders {
     }
 
     static func githubCopilotCLI(environment: [String: String] = ProcessInfo.processInfo.environment) -> (endpoints: [ProbeEndpoint], source: DiscoverySource) {
-        let home = expandHome(environment["COPILOT_HOME"] ?? "~/.copilot")
+        let home = expandHome((environment["COPILOT_HOME"].flatMap { $0.isEmpty ? nil : $0 }) ?? "~/.copilot")
         let configPath = home + "/config.json"
         let configExists = PathTools.isReadableFile(configPath)
         let baseURL = environment["COPILOT_PROVIDER_BASE_URL"]
-        let model = environment["COPILOT_MODEL"] ?? environment["COPILOT_PROVIDER_WIRE_MODEL"]
+        let model = (environment["COPILOT_MODEL"].flatMap { $0.isEmpty ? nil : $0 }) ?? (environment["COPILOT_PROVIDER_WIRE_MODEL"].flatMap { $0.isEmpty ? nil : $0 })
 
         var endpoints: [ProbeEndpoint] = []
         if let baseURL, !baseURL.isEmpty, let model, !model.isEmpty {

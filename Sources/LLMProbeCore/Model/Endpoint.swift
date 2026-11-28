@@ -88,8 +88,12 @@ public struct AuthConfig: Codable, Hashable, Sendable {
         case .none: return L10n.pick(zh: "无凭据", en: "no credential")
         case .bearer: return "Authorization: Bearer \(secret.label)"
         case .xApiKey: return "x-api-key: \(secret.label)"
-        case .header: return "\(headerName ?? "header"): \(secret.label)"
-        case .query: return "?\(queryName ?? "key")=\(secret.label)"
+        case .header:
+            let header = (headerName?.isEmpty == false ? headerName! : "x-api-key")
+            return "\(header): \(secret.label)"
+        case .query:
+            let query = (queryName?.isEmpty == false ? queryName! : "key")
+            return "?\(query)=\(secret.label)"
         }
     }
 }
@@ -184,6 +188,23 @@ public struct ProbeEndpoint: Codable, Hashable, Sendable, Identifiable {
     /// Identity used to de-duplicate endpoints discovered from several configs.
     public var dedupeKey: String {
         "\(wireAPI.rawValue)|\(Self.normalisedBase(baseURL))|\(Self.normalisedModel(model))"
+    }
+
+    /// Distinguishes two accounts pointing at the same URL and model with different credentials.
+    public var credentialFingerprint: String? {
+        switch auth.secret {
+        case .none:
+            return nil
+        case .inline(let value):
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : "inline:\(trimmed)"
+        case .environment(let name):
+            return "env:\(name)"
+        case .file(let path):
+            return "file:\(PathTools.expand(path))"
+        case .keychain(let service, let account):
+            return "keychain:\(service)/\(account)"
+        }
     }
 
     /// Treats `http://host`, `http://host/` and `http://host/v1` as the same

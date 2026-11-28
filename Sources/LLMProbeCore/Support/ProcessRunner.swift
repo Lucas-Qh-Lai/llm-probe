@@ -9,8 +9,45 @@ public enum ProcessRunner {
         public var status: Int32
         public var stdout: String
         public var stderr: String
+        public var timedOut: Bool
 
-        public var isSuccess: Bool { status == 0 }
+        public var isSuccess: Bool { !timedOut && status == 0 }
+    }
+
+    private final class PipeAccumulator: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+
+        func append(_ chunk: Data) {
+            lock.lock()
+            data.append(chunk)
+            lock.unlock()
+        }
+
+        func snapshot() -> Data {
+            lock.lock()
+            let copy = data
+            lock.unlock()
+            return copy
+        }
+    }
+
+    private final class TimeoutFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+
+        func trigger() {
+            lock.lock()
+            value = true
+            lock.unlock()
+        }
+
+        var isTriggered: Bool {
+            lock.lock()
+            let current = value
+            lock.unlock()
+            return current
+        }
     }
 
     public static func run(_ launchPath: String, _ arguments: [String], timeout: TimeInterval = 10) -> Output? {
@@ -32,26 +69,60 @@ public enum ProcessRunner {
         }
         process.environment = environment
 
+        let stdoutBuffer = PipeAccumulator()
+        let stderrBuffer = PipeAccumulator()
+        let pipeGroup = DispatchGroup()
+
+        pipeGroup.enter()
+        stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                pipeGroup.leave()
+            } else {
+                stdoutBuffer.append(chunk)
+            }
+        }
+
+        pipeGroup.enter()
+        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                pipeGroup.leave()
+            } else {
+                stderrBuffer.append(chunk)
+            }
+        }
+
         do {
             try process.run()
         } catch {
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
             return nil
         }
 
+        let timedOut = TimeoutFlag()
         let watchdog = DispatchWorkItem {
-            if process.isRunning { process.terminate() }
+            if process.isRunning {
+                timedOut.trigger()
+                process.terminate()
+            }
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
 
-        let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         watchdog.cancel()
+        _ = pipeGroup.wait(timeout: .now() + 2.0)
+        stdoutPipe.fileHandleForReading.readabilityHandler = nil
+        stderrPipe.fileHandleForReading.readabilityHandler = nil
 
         return Output(
             status: process.terminationStatus,
-            stdout: String(data: stdoutData, encoding: .utf8) ?? "",
-            stderr: String(data: stderrData, encoding: .utf8) ?? ""
+            stdout: String(data: stdoutBuffer.snapshot(), encoding: .utf8) ?? "",
+            stderr: String(data: stderrBuffer.snapshot(), encoding: .utf8) ?? "",
+            timedOut: timedOut.isTriggered
         )
     }
 

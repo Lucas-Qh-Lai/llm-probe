@@ -447,7 +447,7 @@ sudo lsof -i -n -P | grep LLMProbe
 ```bash
 swift build                              # 构建全部 target
 swift build --product llmprobe           # 只构建 CLI（快）
-swift run llmprobe selftest              # 离线自检，必须 42/42 全绿
+swift run llmprobe selftest              # 离线自检，必须 51/51 全绿
 swift test                               # 需要完整 Xcode；只有命令行工具时用 selftest 代替
 ./scripts/build_app.sh release           # 打包并安装到 ~/Applications/LLMProbe.app
 ./scripts/install_cli.sh                 # 安装 CLI
@@ -463,7 +463,7 @@ swift test                               # 需要完整 Xcode；只有命令行�
 
 1. **找一个明确任务**：从现有 Issue 认领，或新开 Issue 描述问题、复现步骤、期望行为；安全问题请使用 GitHub Private Vulnerability Reporting，不要发公开 Issue。
 2. **Fork 并建分支**：`fix/...`、`feature/...`、`discovery/...`、`docs/...` 均可；不要直接推送受保护分支。
-3. **在本机构建验证**：至少运行 `swift build` 与 `swift run llmprobe selftest`。当前基线是 **42/42 全绿**，新增纯函数逻辑必须同步添加 `SelfTest.Check`。
+3. **在本机构建验证**：至少运行 `swift build` 与 `swift run llmprobe selftest`。当前基线是 **51/51 全绿**，新增纯函数逻辑必须同步添加 `SelfTest.Check`。
 4. **提交前跑隐私门禁**：`./scripts/check_privacy.sh` 必须 clean；不得提交真实 base URL、模型名、密钥、Cookie、`state.json`、`.app` 包或本机绝对路径。
 5. **提交 Pull Request**：说明改了什么、为什么、如何验证、影响哪些平台；UI 改动附改前/改后截图，发现器改动附虚构 fixture 的解析结果。PR 会检查构建、自检、隐私、文案与行为回归。
 6. **合并与 Release**：维护者审核合并后更新版本、文档和 Release Notes；Release 采用累积发布，不删除旧 tag 或旧 Release。
@@ -504,7 +504,7 @@ docs/images/             截图与应用图标
 
 ### 离线自检覆盖了什么
 
-`llmprobe selftest` 不联网、不读凭据，42 项检查覆盖：脱敏规则、token 估算、JSONC / TOML / YAML 子集解析（含无缩进序列）、多 Agent provider / model 提取、产品名大小写、SSE 分帧、端点去重与本机识别、协议推断、错误分类（含「从报错里提取上下文上限」）、计划预算、能力缓存优先级、状态文件往返、能力模态完整性、双语文案切换与枚举全覆盖、启动参数解析、传输错误的双语映射、系统语言映射、外观偏好解析（`--appearance`）和 CLI 只输出英文。
+`llmprobe selftest` 不联网、不读凭据，51 项检查覆盖：脱敏规则、token 估算、JSONC / TOML / YAML 子集解析（含无缩进序列）、多 Agent provider / model 提取、产品名大小写、SSE 分帧、端点去重与本机识别、协议推断、错误分类（含「从报错里提取上下文上限」）、计划预算、能力缓存优先级、状态文件往返、能力模态完整性、双语文案切换与枚举全覆盖、启动参数解析、传输错误的双语映射、系统语言映射、外观偏好解析（`--appearance`）和 CLI 只输出英文。
 
 ---
 

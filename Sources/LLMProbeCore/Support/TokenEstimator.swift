@@ -47,11 +47,16 @@ public enum TokenEstimator {
 
     /// Builds a filler string of roughly `tokenCount` tokens, used by the
     /// optional context-window payload search.
-    public static func filler(tokens: Int, unit: String = "amber ") -> String {
+    ///
+    /// Using a 4-letter word (`"word "`) aligns `TokenEstimator.estimate`
+    /// (`1.25` tokens/repeat) closely with real BPE tokenizers (`1` token/repeat),
+    /// avoiding systematic ~3x underestimation during context window binary search.
+    public static func filler(tokens: Int, unit: String = "word ") -> String {
         guard tokens > 0 else { return "" }
-        // `unit` is 6 ASCII characters, which the estimator scores at 2 tokens.
-        let unitTokens = max(1, estimate(unit))
-        let repeats = max(1, tokens / unitTokens)
+        let sampleCount = 16
+        let sampleEstimate = Double(max(1, estimate(String(repeating: unit, count: sampleCount))))
+        let marginalRate = max(0.5, sampleEstimate / Double(sampleCount))
+        let repeats = max(1, Int((Double(tokens) / marginalRate).rounded()))
         return String(repeating: unit, count: repeats).trimmingCharacters(in: .whitespaces)
     }
 }

@@ -9,7 +9,7 @@ public enum ConfigDecoding {
 
     static func dictionary(text: String, path: String) -> [String: Any]? {
         let lower = path.lowercased()
-        if lower.hasSuffix(".toml") { return MiniTOML.parse(text) }
+        if lower.hasSuffix(".toml") { return MiniTOML.parseStrict(text) }
         if lower.hasSuffix(".yaml") || lower.hasSuffix(".yml") {
             guard let value = MiniYAML.parseDocument(text) else { return nil }
             if let dictionary = value as? [String: Any] { return dictionary }

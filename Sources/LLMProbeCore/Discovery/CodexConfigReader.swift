@@ -7,7 +7,8 @@ import Foundation
 public enum CodexConfigReader {
     public static func configPath(environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
         if let home = environment["CODEX_HOME"], !home.isEmpty {
-            return (home as NSString).appendingPathComponent("config.toml")
+            let expanded = PathTools.expand(home, environment: environment)
+            return (expanded as NSString).appendingPathComponent("config.toml")
         }
         return PathTools.homeDirectory + "/.codex/config.toml"
     }
@@ -68,28 +69,22 @@ public enum CodexConfigReader {
             let wireAPI = ProviderInference.wireAPI(hint: table.string("wire_api"), provider: provider, baseURL: baseURL)
             let isActive = activeProviderID == providerID
 
-            var headers = table.stringMap("http_headers")
-            if let envHeaders = table.table("env_http_headers") {
-                for (headerName, variable) in envHeaders {
-                    if let variable = variable as? String, let value = environment[variable] { headers[headerName] = value }
-                }
-            }
+            let headers = table.stringMap("http_headers")
 
-            var authConfig = AuthConfig(style: .bearer, extraHeaders: headers)
-            if wireAPI == .anthropicMessages {
-                authConfig.style = .header
-                authConfig.headerName = "x-api-key"
-            } else if wireAPI == .googleGemini {
-                authConfig.style = .header
-                authConfig.headerName = "x-goog-api-key"
-            }
+            var authConfig = authConfigForWire(wireAPI, extraHeaders: headers)
             if let token = table.string("experimental_bearer_token"), !token.isEmpty {
                 authConfig.secret = .inline(token)
             } else if let envKey = table.string("env_key"), !envKey.isEmpty {
-                authConfig.secret = .environment(envKey)
+                if let key = auth[envKey], !key.isEmpty {
+                    authConfig.secret = .inline(key)
+                } else {
+                    authConfig.secret = .environment(envKey)
+                }
             } else if table.bool("requires_openai_auth") == true || isActive {
                 if let key = auth["OPENAI_API_KEY"], !key.isEmpty {
                     authConfig.secret = .inline(key)
+                } else if let token = auth["access_token"], !token.isEmpty {
+                    authConfig.secret = .inline(token)
                 } else if let key = environment["OPENAI_API_KEY"], !key.isEmpty {
                     authConfig.secret = .environment("OPENAI_API_KEY")
                 }
@@ -99,6 +94,7 @@ public enum CodexConfigReader {
                 providerID: providerID,
                 isActive: isActive,
                 activeModel: activeModel,
+                providerCount: providers.count,
                 root: root,
                 catalog: catalog
             )
@@ -131,13 +127,23 @@ public enum CodexConfigReader {
         if endpoints.isEmpty, let baseURL = root.string("base_url"), !baseURL.isEmpty, let model = root.string("model") {
             let provider = ProviderInference.kind(from: activeProviderID ?? "custom", baseURL: baseURL)
             let wireAPI = ProviderInference.wireAPI(hint: root.string("wire_api"), provider: provider, baseURL: baseURL)
+            var bareAuth = authConfigForWire(wireAPI)
+            if let envKey = root.string("env_key"), !envKey.isEmpty {
+                bareAuth.secret = (auth[envKey].flatMap { $0.isEmpty ? nil : $0 }).map { .inline($0) } ?? .environment(envKey)
+            } else if let key = auth["OPENAI_API_KEY"], !key.isEmpty {
+                bareAuth.secret = .inline(key)
+            } else if let token = auth["access_token"], !token.isEmpty {
+                bareAuth.secret = .inline(token)
+            } else if let key = environment["OPENAI_API_KEY"], !key.isEmpty {
+                bareAuth.secret = .environment("OPENAI_API_KEY")
+            }
             endpoints.append(ProbeEndpoint(
                 name: "\(origin.displayName) · \(model)",
                 provider: provider,
                 wireAPI: wireAPI,
                 baseURL: baseURL,
                 model: model,
-                auth: AuthConfig(secret: environment["OPENAI_API_KEY"] != nil ? .environment("OPENAI_API_KEY") : .none),
+                auth: bareAuth,
                 origin: EndpointOrigin(sourceID: origin.sourceID, displayName: origin.displayName, path: origin.path, pointer: "base_url"),
                 declaredContextWindow: declaredContext,
                 knownModels: catalog.map(\.id),
@@ -147,10 +153,23 @@ public enum CodexConfigReader {
         return endpoints
     }
 
+    private static func authConfigForWire(_ wireAPI: WireAPI, extraHeaders: [String: String] = [:]) -> AuthConfig {
+        var authConfig = AuthConfig(style: .bearer, extraHeaders: extraHeaders)
+        if wireAPI == .anthropicMessages {
+            authConfig.style = .header
+            authConfig.headerName = "x-api-key"
+        } else if wireAPI == .googleGemini {
+            authConfig.style = .header
+            authConfig.headerName = "x-goog-api-key"
+        }
+        return authConfig
+    }
+
     private static func modelsForProvider(
         providerID: String,
         isActive: Bool,
         activeModel: String?,
+        providerCount: Int,
         root: [String: Any],
         catalog: [ModelCatalogEntry]
     ) -> [String] {
@@ -164,7 +183,9 @@ public enum CodexConfigReader {
                 if let model = profile.string("model") { models.append(model) }
             }
         }
-        if models.isEmpty { models.append(contentsOf: catalog.prefix(3).map(\.id)) }
+        if models.isEmpty, (isActive || providerCount == 1) {
+            models.append(contentsOf: catalog.prefix(3).map(\.id))
+        }
         if models.isEmpty, let activeModel { models.append(activeModel) }
         var seen = Set<String>()
         return models.filter { !$0.isEmpty && seen.insert($0).inserted }
@@ -174,8 +195,9 @@ public enum CodexConfigReader {
     /// that advertises context limits.
     static func readModelCatalog(root: [String: Any], configPath: String) -> [ModelCatalogEntry] {
         guard let relative = root.string("model_catalog_json"), !relative.isEmpty else { return [] }
-        let directory = (configPath as NSString).deletingLastPathComponent
-        var candidate = relative.hasPrefix("/") ? relative : (directory as NSString).appendingPathComponent(relative)
+        let directory = (PathTools.expand(configPath) as NSString).deletingLastPathComponent
+        let expandedRelative = PathTools.expand(relative)
+        var candidate = expandedRelative.hasPrefix("/") ? expandedRelative : (directory as NSString).appendingPathComponent(expandedRelative)
         if !PathTools.isReadableFile(candidate), !relative.hasSuffix(".json") { candidate += ".json" }
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: PathTools.expand(candidate))),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }

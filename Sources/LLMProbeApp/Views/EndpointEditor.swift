@@ -9,7 +9,6 @@ struct EndpointEditor: View {
     @State private var secretText: String = ""
     @State private var secretKind: SecretKind
     @State private var environmentName: String = ""
-    @State private var customHeaderName: String = "Authorization"
     @State private var extraHeadersText: String = ""
     @State private var validationMessage: String?
 
@@ -38,17 +37,27 @@ struct EndpointEditor: View {
         case .environment(let name):
             _secretKind = State(initialValue: .environment)
             _environmentName = State(initialValue: name)
-        case .keychain:
+        case .keychain(let service, let account):
             _secretKind = State(initialValue: .keychain)
+            _environmentName = State(initialValue: "\(service)/\(account)")
         case .file(let path):
             _secretKind = State(initialValue: .file)
             _environmentName = State(initialValue: path)
         }
+        let formattedHeaders = endpoint.extraHeaders
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key): \($0.value)" }
+            .joined(separator: "\n")
+        _extraHeadersText = State(initialValue: formattedHeaders)
+    }
+
+    private var isEditingExisting: Bool {
+        model.state.endpoints.contains(where: { $0.id == draft.id })
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(draft.name.isEmpty ? L10n.t("编辑端点", "Edit endpoint") : draft.name)
+            Text(draft.name.isEmpty ? (isEditingExisting ? L10n.t("编辑端点", "Edit endpoint") : L10n.t("添加端点", "Add endpoint")) : draft.name)
                 .font(.title3.weight(.semibold))
                 .padding(.horizontal, 18)
                 .padding(.top, 16)
@@ -60,14 +69,26 @@ struct EndpointEditor: View {
 
             Form {
                 Section(L10n.t("基本信息", "Basics")) {
-                    TextField(L10n.t("名称", "Name"), text: $draft.name)
+                    TextField(L10n.t("名称", "Name"), text: $draft.name, prompt: Text(L10n.t("留空将自动按厂商和模型命名", "Leave blank to name from vendor & model")))
                     Picker(L10n.t("厂商", "Vendor"), selection: $draft.provider) {
                         ForEach(ProviderKind.allCases) { kind in
                             Text(kind.localizedName).tag(kind)
                         }
                     }
-                    Picker(L10n.t("协议", "Protocol"), selection: $draft.wireAPI) {
-                        ForEach(WireAPI.selectable) { api in
+                    .onChange(of: draft.provider) { oldProvider, newProvider in
+                        // If baseURL is empty or matches the previous vendor's default, update it cleanly.
+                        let trimmed = draft.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmed.isEmpty || trimmed == oldProvider.defaultBaseURL {
+                            if let nextBase = newProvider.defaultBaseURL {
+                                draft.baseURL = nextBase
+                            }
+                        }
+                        if oldProvider.defaultWireAPI == draft.wireAPI {
+                            draft.wireAPI = newProvider.defaultWireAPI
+                        }
+                    }
+                    Picker(L10n.t("协议", "Wire API"), selection: $draft.wireAPI) {
+                        ForEach(WireAPI.allCases) { api in
                             Text(api.localizedName).tag(api)
                         }
                     }
@@ -82,6 +103,13 @@ struct EndpointEditor: View {
                     Picker(L10n.t("位置", "Placement"), selection: $draft.auth.style) {
                         ForEach(AuthConfig.Style.allCases) { style in
                             Text(style.localizedName).tag(style)
+                        }
+                    }
+                    .onChange(of: draft.auth.style) { _, newStyle in
+                        if newStyle == .header, (draft.auth.headerName ?? "").isEmpty {
+                            draft.auth.headerName = "x-api-key"
+                        } else if newStyle == .query, (draft.auth.queryName ?? "").isEmpty {
+                            draft.auth.queryName = "key"
                         }
                     }
                     if draft.auth.style == .header {
@@ -142,16 +170,17 @@ struct EndpointEditor: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .padding(.horizontal, 18)
+                    .padding(.vertical, 4)
             }
 
             Divider()
             HStack {
                 Button(L10n.t("恢复", "Revert")) { reset() }
-                    .disabled(model.editorTarget == nil)
+                    .disabled(!isEditingExisting)
                 Spacer()
                 Button(L10n.t("取消", "Cancel")) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button(model.editorTarget?.name.isEmpty == false ? L10n.t("保存", "Save") : L10n.t("添加", "Add")) {
+                Button(isEditingExisting ? L10n.t("保存", "Save") : L10n.t("添加", "Add")) {
                     commit()
                 }
                 .keyboardShortcut(.defaultAction)
@@ -159,17 +188,39 @@ struct EndpointEditor: View {
             }
             .padding(14)
         }
-        .frame(width: 560, height: 640)
-        .onAppear {
-            extraHeadersText = draft.extraHeaders
-                .sorted { $0.key < $1.key }
-                .map { "\($0.key): \($0.value)" }
-                .joined(separator: "\n")
-        }
+        .frame(width: 560, height: 650)
     }
 
     private func reset() {
-        if let target = model.editorTarget { draft = target }
+        guard let target = model.editorTarget else { return }
+        draft = target
+        validationMessage = nil
+        switch target.auth.secret {
+        case .none:
+            secretKind = .none
+            secretText = ""
+            environmentName = ""
+        case .inline(let value):
+            secretKind = .inline
+            secretText = value
+            environmentName = ""
+        case .environment(let name):
+            secretKind = .environment
+            environmentName = name
+            secretText = ""
+        case .keychain(let service, let account):
+            secretKind = .keychain
+            environmentName = "\(service)/\(account)"
+            secretText = ""
+        case .file(let path):
+            secretKind = .file
+            environmentName = path
+            secretText = ""
+        }
+        extraHeadersText = target.extraHeaders
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key): \($0.value)" }
+            .joined(separator: "\n")
     }
 
     private func commit() {
@@ -179,28 +230,60 @@ struct EndpointEditor: View {
             validationMessage = L10n.t("Base URL 与模型 ID 不能为空。", "Base URL and model ID are required.")
             return
         }
-        guard URL(string: trimmedBase)?.scheme != nil else {
-            validationMessage = L10n.t("Base URL 必须是完整的 http(s) 地址。", "The base URL must be a full http(s) address.")
+        guard let parsedURL = URL(string: trimmedBase),
+              let scheme = parsedURL.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              parsedURL.host?.isEmpty == false else {
+            validationMessage = L10n.t("Base URL 必须是完整的 http(s) 地址。", "The base URL must be a full http(s) URL with a host.")
             return
         }
-        draft.baseURL = trimmedBase
-        draft.model = trimmedModel
-        if draft.name.trimmingCharacters(in: .whitespaces).isEmpty {
-            draft.name = "\(draft.provider.displayName) · \(trimmedModel)"
+
+        if draft.auth.style == .header {
+            let header = (draft.auth.headerName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            draft.auth.headerName = header.isEmpty ? "x-api-key" : header
+        } else if draft.auth.style == .query {
+            let query = (draft.auth.queryName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            draft.auth.queryName = query.isEmpty ? "key" : query
         }
 
         switch secretKind {
-        case .none: draft.auth.secret = .none
-        case .inline: draft.auth.secret = secretText.isEmpty ? .none : .inline(secretText)
-        case .environment: draft.auth.secret = environmentName.isEmpty ? .none : .environment(environmentName)
-        case .file: draft.auth.secret = environmentName.isEmpty ? .none : .file(path: environmentName)
-        case .keychain:
-            let parts = environmentName.split(separator: "/", maxSplits: 1).map(String.init)
-            if parts.count == 2 {
-                draft.auth.secret = .keychain(service: parts[0], account: parts[1])
-            } else {
-                draft.auth.secret = .none
+        case .none:
+            draft.auth.secret = .none
+        case .inline:
+            let trimmedKey = secretText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedKey.isEmpty else {
+                validationMessage = L10n.t("请填写密钥，或将鉴权方式改为“无密钥”。", "Enter an API key or choose No key.")
+                return
             }
+            draft.auth.secret = .inline(trimmedKey)
+        case .environment:
+            let trimmedEnv = environmentName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedEnv.isEmpty else {
+                validationMessage = L10n.t("请填写环境变量名。", "Enter an environment variable name.")
+                return
+            }
+            draft.auth.secret = .environment(trimmedEnv)
+        case .file:
+            let trimmedPath = environmentName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedPath.isEmpty else {
+                validationMessage = L10n.t("请填写密钥文件路径。", "Enter a key file path.")
+                return
+            }
+            draft.auth.secret = .file(path: trimmedPath)
+        case .keychain:
+            let trimmedKC = environmentName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let parts = trimmedKC.split(separator: "/", maxSplits: 1).map { String($0).trimmingCharacters(in: .whitespaces) }
+            guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else {
+                validationMessage = L10n.t("钥匙串条目格式必须为 service/account。", "Keychain entry must be formatted as service/account.")
+                return
+            }
+            draft.auth.secret = .keychain(service: parts[0], account: parts[1])
+        }
+
+        draft.baseURL = trimmedBase
+        draft.model = trimmedModel
+        if draft.name.trimmingCharacters(in: .whitespaces).isEmpty {
+            draft.name = "\(draft.provider.localizedName) · \(trimmedModel)"
         }
 
         var headers: [String: String] = [:]
@@ -211,7 +294,7 @@ struct EndpointEditor: View {
             if !key.isEmpty { headers[key] = value }
         }
         draft.extraHeaders = headers
-        if draft.tags.isEmpty { draft.tags = [L10n.t("手动添加", "Manual")] }
+        if draft.tags.isEmpty { draft.tags = ["Manual"] }
         model.commitEditor(draft)
         dismiss()
     }

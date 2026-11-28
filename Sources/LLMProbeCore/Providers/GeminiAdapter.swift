@@ -41,11 +41,10 @@ public struct GeminiAdapter: ProviderAdapter {
         if let temperature = request.temperature { generationConfig["temperature"] = temperature }
         if let schema = request.responseSchema {
             generationConfig["responseMimeType"] = "application/json"
-            generationConfig["responseSchema"] = schema
+            generationConfig["responseSchema"] = Self.sanitiseSchema(schema)
         } else if request.forceJSONObject {
             generationConfig["responseMimeType"] = "application/json"
         }
-        if !generationConfig.isEmpty { body["generationConfig"] = generationConfig }
 
         if !request.tools.isEmpty {
             body["tools"] = [[
@@ -63,7 +62,14 @@ public struct GeminiAdapter: ProviderAdapter {
                 body["toolConfig"] = ["functionCallingConfig": ["mode": mode]]
             }
         }
-        for (key, value) in request.extraBody { body[key] = value }
+        for (key, value) in request.extraBody {
+            if key == "generationConfig", let extraConfig = value as? [String: Any] {
+                for (cfgKey, cfgVal) in extraConfig { generationConfig[cfgKey] = cfgVal }
+            } else {
+                body[key] = value
+            }
+        }
+        if !generationConfig.isEmpty { body["generationConfig"] = generationConfig }
 
         var headers = resolved.headers
         headers["Accept"] = request.stream ? "text/event-stream" : "application/json"
@@ -88,10 +94,10 @@ public struct GeminiAdapter: ProviderAdapter {
            let content = candidate["content"] as? [String: Any],
            let parts = content["parts"] as? [[String: Any]] {
             for part in parts {
-                if let value = part["text"] as? String { text += value }
                 if let thought = part["thought"] as? Bool, thought, let value = part["text"] as? String {
                     reasoning += value
-                    text = text.replacingOccurrences(of: value, with: "")
+                } else if let value = part["text"] as? String {
+                    text += value
                 }
                 if let call = part["functionCall"] as? [String: Any] {
                     let args = (call["args"] as? [String: Any]) ?? [:]
@@ -170,13 +176,28 @@ public struct GeminiAdapter: ProviderAdapter {
         let url = generationURL(resolved: resolved, streaming: true)
         let body: [String: Any] = [
             "contents": [["role": "user", "parts": [["text": "hi"]]]],
-            "generationConfig": ["maxOutputTokens": 9_999_999_999],
+            "generationConfig": ["maxOutputTokens": 2_000_000_000],
         ]
         return HTTPRequestSpec(url: url, method: "POST", headers: resolved.headers, body: try? JSONBody.data(body), timeout: 20)
     }
 
     public func decodeLimitQuery(_ payload: HTTPResponsePayload) -> LimitQueryAnswer? {
         OpenAIChatAdapter().decodeLimitQuery(payload)
+    }
+
+    /// Gemini's `responseSchema` rejects JSON Schema's `additionalProperties` field.
+    static func sanitiseSchema(_ schema: [String: Any]) -> [String: Any] {
+        var result: [String: Any] = [:]
+        for (key, value) in schema where key != "additionalProperties" {
+            if let dict = value as? [String: Any] {
+                result[key] = sanitiseSchema(dict)
+            } else if let array = value as? [[String: Any]] {
+                result[key] = array.map { sanitiseSchema($0) }
+            } else {
+                result[key] = value
+            }
+        }
+        return result
     }
 
     /// Reads one `generateContent` object out of a stream (used by the decoder).
@@ -192,6 +213,7 @@ final class GeminiStreamDecoder: ProviderStreamDecoder {
     private var usage = UsageReport.none
     private var finishReason: String?
     private var seenText = ""
+    private var nextToolIndex = 0
 
     init(adapter: GeminiAdapter) {
         self.adapter = adapter
@@ -200,16 +222,27 @@ final class GeminiStreamDecoder: ProviderStreamDecoder {
     func consume(_ event: SSEEvent) -> [StreamEvent] {
         if event.isDone { return [] }
         guard let data = event.data.data(using: .utf8), let object = JSONBody.object(data) else { return [] }
+        if let error = JSONBody.errorPayload(object) {
+            return [.error(AdapterError.describe(error))]
+        }
         let response = adapter.decodeStreamObject(object)
         var events: [StreamEvent] = []
         if !response.text.isEmpty {
-            let delta = response.text.hasPrefix(seenText) ? String(response.text.dropFirst(seenText.count)) : response.text
-            seenText = response.text
+            let delta: String
+            if seenText.count >= 8, response.text.count > seenText.count, response.text.hasPrefix(seenText) {
+                delta = String(response.text.dropFirst(seenText.count))
+                seenText = response.text
+            } else {
+                delta = response.text
+                seenText += response.text
+            }
             if !delta.isEmpty { events.append(.textDelta(delta)) }
         }
         if !response.reasoning.isEmpty { events.append(.reasoningDelta(response.reasoning)) }
         for call in response.toolCalls {
-            events.append(.toolCallDelta(index: 0, id: call.id, name: call.name, argumentsFragment: call.argumentsJSON))
+            let index = nextToolIndex
+            nextToolIndex += 1
+            events.append(.toolCallDelta(index: index, id: call.id, name: call.name, argumentsFragment: call.argumentsJSON))
         }
         if response.usage.total > 0 {
             usage = response.usage

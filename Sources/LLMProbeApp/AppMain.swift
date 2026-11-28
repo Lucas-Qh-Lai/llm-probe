@@ -11,9 +11,6 @@ struct LLMProbeAppMain: App {
         WindowGroup("LLMProbe") {
             ContentView()
                 .environmentObject(model)
-                // `idealWidth/idealHeight` are what SwiftUI turns into the window
-                // size. Without them the window collapses to the ideal size of
-                // whatever is on screen — which for the empty state is tiny.
                 .frame(
                     minWidth: 1080,
                     idealWidth: 1340,
@@ -23,37 +20,40 @@ struct LLMProbeAppMain: App {
                     maxHeight: .infinity
                 )
         }
-        .defaultSize(width: 1340, height: 900)
+        .defaultSize(width: 1340, height: 880)
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified(showsTitle: true))
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Add endpoint…") { model.beginAdd() }
+                Button(L10n.t("添加端点…", "Add endpoint…")) { model.beginAdd() }
                     .keyboardShortcut("n", modifiers: .command)
-                Button("Discover local configuration…") {
+                    .disabled(model.showEditor || model.showDiscovery)
+                Button(L10n.t("自动探测本地配置…", "Discover local configuration…")) {
                     model.showDiscovery = true
                     Task { await model.discover() }
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
+                .disabled(model.showEditor || model.showDiscovery)
             }
             CommandGroup(replacing: .appSettings) {
-                // SwiftUI's own Settings scene is not used; see
-                // SettingsWindowController for the layout loop it caused.
-                Button("Settings…") { SettingsWindowController.shared.show() }
+                Button(L10n.t("设置…", "Settings…")) { SettingsWindowController.shared.show() }
                     .keyboardShortcut(",", modifiers: .command)
             }
-            CommandMenu("Probe") {
-                Button("Run selected endpoint") { model.runSelected() }
+            CommandMenu(L10n.t("探针", "Probe")) {
+                Button(L10n.t("运行当前端点", "Run selected endpoint")) { model.runSelected() }
                     .keyboardShortcut(.return, modifiers: .command)
-                Button("Run all endpoints") { model.runAll() }
+                    .disabled(model.selectedEndpoint == nil || model.runningID != nil || model.showEditor || model.showDiscovery)
+                Button(L10n.t("运行全部启用端点", "Run all enabled endpoints")) { model.runAll() }
                     .keyboardShortcut("r", modifiers: [.command, .shift])
-                Button("Cancel") { model.cancelRun() }
+                    .disabled(model.endpoints.filter(\.enabled).isEmpty || model.runningID != nil || model.showEditor || model.showDiscovery)
+                Button(L10n.t("取消运行", "Cancel")) { model.cancelRun() }
                     .keyboardShortcut(".", modifiers: .command)
+                    .disabled(model.runningID == nil)
                 Divider()
-                Picker("Plan", selection: $model.plan) {
-                    Text("Free (no completion tokens)").tag(ProbePlan.free)
-                    Text("Quick").tag(ProbePlan.quick)
-                    Text("Deep").tag(ProbePlan.deep)
+                Picker(L10n.t("强度", "Plan"), selection: $model.plan) {
+                    Text(L10n.t("免费（不消耗输出 token）", "Free (no completion tokens)")).tag(ProbePlan.free)
+                    Text(L10n.t("快速", "Quick")).tag(ProbePlan.quick)
+                    Text(L10n.t("深度", "Deep")).tag(ProbePlan.deep)
                 }
             }
         }

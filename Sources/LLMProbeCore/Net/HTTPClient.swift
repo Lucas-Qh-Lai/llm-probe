@@ -60,7 +60,6 @@ public final class HTTPClient: @unchecked Sendable {
     public static let shared = HTTPClient()
 
     private let session: URLSession
-    private let streamingSession: URLSession
 
     public init(configuration: URLSessionConfiguration? = nil) {
         let config = configuration ?? .ephemeral
@@ -75,8 +74,10 @@ public final class HTTPClient: @unchecked Sendable {
         #endif
         config.timeoutIntervalForResource = 600
         session = URLSession(configuration: config)
-        let streamingConfig = config.copy() as? URLSessionConfiguration ?? config
-        streamingSession = URLSession(configuration: streamingConfig)
+    }
+
+    deinit {
+        session.invalidateAndCancel()
     }
 
     // MARK: - Buffered
@@ -114,7 +115,7 @@ public final class HTTPClient: @unchecked Sendable {
         request.httpBody = spec.body
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         for (key, value) in spec.headers { request.setValue(value, forHTTPHeaderField: key) }
-        return HTTPStream(configuration: streamingSession.configuration, request: request)
+        return HTTPStream(configuration: session.configuration, request: request)
     }
 
     static func normaliseHeaders(_ raw: [AnyHashable: Any]?) -> [String: String] {
@@ -254,11 +255,18 @@ private final class StreamController: @unchecked Sendable {
         let task = session.dataTask(with: request)
         delegate.task = task
         self.task = task
+        continuation.onTermination = { [weak task, weak session] _ in
+            task?.cancel()
+            session?.invalidateAndCancel()
+            state.resolve(nil)
+        }
         task.resume()
     }
 
     func cancel() {
         task?.cancel()
+        session?.invalidateAndCancel()
+        state.resolve(nil)
     }
 
     func waitForSummary() async -> HTTPStreamSummary? {
@@ -339,7 +347,10 @@ private final class StreamDelegate: NSObject, URLSessionDataDelegate, @unchecked
         byteCount += data.count
         // Non-2xx bodies are error payloads: buffer them so the classifier can read them.
         if status >= 400 {
-            buffer.append(data)
+            let maxErrorBytes = 256 * 1024
+            if buffer.count < maxErrorBytes {
+                buffer.append(data.prefix(maxErrorBytes - buffer.count))
+            }
             return
         }
         onChunk(data, elapsed)

@@ -53,10 +53,16 @@ public struct DiscoveryResult: Sendable {
     /// richest entry and merging the origins together.
     public static func dedupe(_ endpoints: [ProbeEndpoint]) -> [ProbeEndpoint] {
         var ordered: [ProbeEndpoint] = []
-        var indexByKey: [String: Int] = [:]
+        var indicesByKey: [String: [Int]] = [:]
         for endpoint in endpoints {
             let key = endpoint.dedupeKey
-            if let index = indexByKey[key] {
+            let fp = endpoint.credentialFingerprint
+            let candidates = indicesByKey[key] ?? []
+            let matchIndex = candidates.first { idx in
+                let existingFP = ordered[idx].credentialFingerprint
+                return existingFP == nil || fp == nil || existingFP == fp
+            }
+            if let index = matchIndex {
                 var existing = ordered[index]
                 var origins = existing.tags
                 if let origin = endpoint.origin, !origins.contains(origin.displayName) {
@@ -66,12 +72,24 @@ public struct DiscoveryResult: Sendable {
                 existing.declaredContextWindow = existing.declaredContextWindow ?? endpoint.declaredContextWindow
                 existing.declaredMaxOutputTokens = existing.declaredMaxOutputTokens ?? endpoint.declaredMaxOutputTokens
                 if existing.knownModels.isEmpty { existing.knownModels = endpoint.knownModels }
-                if existing.auth.secret.isNone, !endpoint.auth.secret.isNone { existing.auth = endpoint.auth }
+                for (k, v) in endpoint.extraHeaders where existing.extraHeaders[k] == nil {
+                    existing.extraHeaders[k] = v
+                }
+                for (k, v) in endpoint.queryParams where existing.queryParams[k] == nil {
+                    existing.queryParams[k] = v
+                }
+                if existing.auth.secret.isNone, !endpoint.auth.secret.isNone {
+                    existing.auth = endpoint.auth
+                } else if case .environment = existing.auth.secret, case .inline = endpoint.auth.secret {
+                    existing.auth = endpoint.auth
+                }
                 ordered[index] = existing
             } else {
-                indexByKey[key] = ordered.count
+                indicesByKey[key, default: []].append(ordered.count)
                 var value = endpoint
-                if let origin = endpoint.origin { value.tags = [origin.displayName] }
+                if let origin = endpoint.origin, !value.tags.contains(origin.displayName) {
+                    value.tags = value.tags.isEmpty ? [origin.displayName] : value.tags
+                }
                 ordered.append(value)
             }
         }
@@ -83,52 +101,69 @@ public struct DiscoveryResult: Sendable {
 public enum ProviderInference {
     public static func kind(from identifier: String, baseURL: String? = nil) -> ProviderKind {
         let haystack = (identifier + " " + (baseURL ?? "")).lowercased()
-        let table: [(String, ProviderKind)] = [
-            ("openai", .openai),
-            ("anthropic", .anthropic),
-            ("claude", .anthropic),
-            ("google", .google),
-            ("gemini", .google),
-            ("generativelanguage", .google),
-            ("azure", .azureOpenAI),
-            ("openrouter", .openrouter),
-            ("deepseek", .deepseek),
-            ("moonshot", .moonshot),
-            ("kimi", .moonshot),
-            ("zhipu", .zhipu),
-            ("bigmodel", .zhipu),
-            ("glm", .zhipu),
-            ("dashscope", .dashscope),
-            ("qwen", .dashscope),
-            ("minimax", .minimax),
-            ("xiaomi", .xiaomi),
-            ("mimo", .xiaomi),
-            ("iflow", .iflow),
-            ("xinliu", .iflow),
-            ("z.ai", .zhipu),
-            ("zai", .zhipu),
-            ("siliconflow", .siliconflow),
-            ("groq", .groq),
-            ("mistral", .mistral),
-            ("xai", .xai),
-            ("together", .together),
-            ("fireworks", .fireworks),
-            ("perplexity", .perplexity),
-            ("cerebras", .cerebras),
-            ("ollama", .ollama),
-            ("lmstudio", .lmstudio),
-            ("lm-studio", .lmstudio),
-            ("mlx", .mlx),
-            ("vllm", .vllm),
-            ("litellm", .litellm),
-            ("one-api", .oneapi),
-            ("oneapi", .oneapi),
-            ("new-api", .oneapi),
-            ("command-code", .commandCode),
-            ("commandcode", .commandCode),
-            ("command code", .commandCode),
+        if haystack.contains("openai-compatible") || haystack.contains("openai_compatible") {
+            let trimmed = (baseURL ?? "").lowercased()
+            if !trimmed.isEmpty, !trimmed.contains("api.openai.com") {
+                return kind(from: trimmed, baseURL: nil)
+            }
+            return .custom
+        }
+        // Specific hosts / vendors must precede generic `openai` (e.g. Groq's `/openai/v1` or Azure OpenAI).
+        let table: [(String, ProviderKind, Bool)] = [
+            ("azure", .azureOpenAI, false),
+            ("groq", .groq, false),
+            ("openrouter", .openrouter, false),
+            ("anthropic", .anthropic, false),
+            ("claude", .anthropic, false),
+            ("generativelanguage", .google, false),
+            ("google", .google, false),
+            ("gemini", .google, false),
+            ("deepseek", .deepseek, false),
+            ("moonshot", .moonshot, false),
+            ("kimi", .moonshot, false),
+            ("zhipu", .zhipu, false),
+            ("bigmodel", .zhipu, false),
+            ("z.ai", .zhipu, false),
+            ("zai", .zhipu, true),
+            ("glm", .zhipu, true),
+            ("dashscope", .dashscope, false),
+            ("qwen", .dashscope, false),
+            ("minimax", .minimax, false),
+            ("xiaomi", .xiaomi, false),
+            ("mimo", .xiaomi, true),
+            ("iflow", .iflow, false),
+            ("xinliu", .iflow, false),
+            ("siliconflow", .siliconflow, false),
+            ("mistral", .mistral, false),
+            ("api.x.ai", .xai, false),
+            ("x.ai", .xai, true),
+            ("xai", .xai, true),
+            ("together", .together, false),
+            ("fireworks", .fireworks, false),
+            ("perplexity", .perplexity, false),
+            ("cerebras", .cerebras, false),
+            ("ollama", .ollama, false),
+            ("lmstudio", .lmstudio, false),
+            ("lm-studio", .lmstudio, false),
+            ("mlx", .mlx, true),
+            ("vllm", .vllm, false),
+            ("litellm", .litellm, false),
+            ("one-api", .oneapi, false),
+            ("oneapi", .oneapi, false),
+            ("new-api", .oneapi, false),
+            ("command-code", .commandCode, false),
+            ("commandcode", .commandCode, false),
+            ("command code", .commandCode, false),
+            ("openai", .openai, false),
         ]
-        for (needle, kind) in table where haystack.contains(needle) { return kind }
+        let tokens = Set(haystack.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
+        for (needle, kind, requireToken) in table {
+            if requireToken {
+                if tokens.contains(needle) { return kind }
+            } else if haystack.contains(needle) {
+                return kind
+            }
+        }
         return .custom
     }
 

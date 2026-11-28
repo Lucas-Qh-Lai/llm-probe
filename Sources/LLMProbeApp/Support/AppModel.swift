@@ -44,6 +44,9 @@ final class AppModel: ObservableObject {
 
     private var currentEngine: ProbeEngine?
     private var runTask: Task<Void, Never>?
+    private var batchTask: Task<Void, Never>?
+    private var discoverTask: Task<DiscoveryResult, Never>?
+    private var activeRunToken: UUID?
     private var isApplyingInitialLanguage = true
     private var isApplyingInitialAppearance = true
 
@@ -56,8 +59,6 @@ final class AppModel: ObservableObject {
     }
 
     init() {
-        // `--language zh|en` wins (documentation screenshots), otherwise the
-        // stored preference, otherwise the system language.
         let preference = LaunchOptions.shared.language ?? LanguageSettings.loadPreference()
         LanguageSettings.shared.apply(preference, persist: false)
         self.language = preference
@@ -65,10 +66,18 @@ final class AppModel: ObservableObject {
         AppearanceSettings.shared.apply(appearancePreference, persist: false)
         self.appearance = appearancePreference
         AppearanceController.apply(appearancePreference)
-        self.state = EndpointStoreFile.load()
+        let loaded = EndpointStoreFile.loadWithStatus()
+        self.state = loaded.state
         selection = state.selectedID ?? state.endpoints.first?.id
         isApplyingInitialLanguage = false
         isApplyingInitialAppearance = false
+        if let loadError = loaded.errorMessage {
+            self.banner = Banner(
+                kind: .error,
+                title: L10n.t("状态恢复提示", "State recovery notice"),
+                message: loadError
+            )
+        }
         startLaunchActions()
     }
 
@@ -88,19 +97,16 @@ final class AppModel: ObservableObject {
         isApplyingInitialAppearance = false
     }
 
-    /// Applies a language chosen in the settings pane.
     func setLanguage(_ value: AppLanguage) {
         language = value
     }
 
-    /// Applies an appearance chosen in the settings pane.
     func setAppearance(_ value: AppAppearance) {
         appearance = value
     }
 
     private func startLaunchActions() {
         if state.autoRunOnLaunch || LaunchOptions.shared.autoRun || ProcessInfo.processInfo.environment["LLM_PROBE_AUTORUN"] != nil {
-            // Give SwiftUI one runloop turn to lay out before the first request.
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 900_000_000)
                 self?.runSelected()
@@ -131,6 +137,19 @@ final class AppModel: ObservableObject {
         return state.history[endpoint.dedupeKey] ?? []
     }
 
+    static func localizedGroupName(_ raw: String) -> String {
+        switch raw {
+        case "CLI import", "CLI 导入":
+            return L10n.t("CLI 导入", "CLI import")
+        case "Manual", "手动添加":
+            return L10n.t("手动添加", "Manual")
+        case "local":
+            return L10n.t("本地服务", "Local servers")
+        default:
+            return raw
+        }
+    }
+
     /// Endpoints grouped for the sidebar, by where they were discovered.
     var groupedEndpoints: [(group: String, items: [ProbeEndpoint])] {
         let filtered: [ProbeEndpoint]
@@ -147,7 +166,8 @@ final class AppModel: ObservableObject {
         }
         var groups: [String: [ProbeEndpoint]] = [:]
         for endpoint in filtered {
-            let group = endpoint.tags.first ?? L10n.t("手动添加", "Manual")
+            let rawGroup = endpoint.tags.first ?? "Manual"
+            let group = Self.localizedGroupName(rawGroup)
             groups[group, default: []].append(endpoint)
         }
         return groups
@@ -167,19 +187,23 @@ final class AppModel: ObservableObject {
     // MARK: - Discovery
 
     func discover() async {
+        guard !isDiscovering else { return }
         isDiscovering = true
         defer { isDiscovering = false }
-        let result: DiscoveryResult
-        if LaunchOptions.shared.demoDiscovery {
-            // Documentation / screenshot mode: never read the real machine.
-            try? await Task.sleep(nanoseconds: 600_000_000)
-            result = DemoDiscovery.result()
-        } else {
-            result = await ConfigDiscovery.scan(includeLocalServers: includeLocalServers)
+
+        let task = Task<DiscoveryResult, Never> { [includeLocalServers] in
+            if LaunchOptions.shared.demoDiscovery {
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                return DemoDiscovery.result()
+            } else {
+                return await ConfigDiscovery.scan(includeLocalServers: includeLocalServers)
+            }
         }
-        // Discovery never writes to the endpoint list by itself. The result is
-        // held until the user confirms it, so closing the sheet with "Cancel"
-        // leaves the list exactly as it was.
+        discoverTask = task
+        let result = await task.value
+        discoverTask = nil
+        guard !Task.isCancelled else { return }
+
         discovery = result
         state.lastDiscovery = result.scannedAt
         save()
@@ -194,15 +218,14 @@ final class AppModel: ObservableObject {
         )
     }
 
-    /// How many endpoints the pending discovery result would add.
     var pendingDiscoveryCount: Int { discovery?.endpoints.count ?? 0 }
 
-    /// Applies the pending discovery result to the endpoint list.
     @discardableResult
     func importDiscovered() -> Int {
-        guard let result = discovery else { return 0 }
+        guard let result = discovery, !result.endpoints.isEmpty else { return 0 }
         mergeDiscovered(result.endpoints)
         state.lastDiscovery = result.scannedAt
+        discovery = nil
         save()
         let found = result.sources.filter { $0.status == .found }.count
         banner = Banner(
@@ -216,22 +239,27 @@ final class AppModel: ObservableObject {
         return result.endpoints.count
     }
 
-    /// Drops the pending discovery result without touching the endpoint list.
     func cancelDiscovery() {
+        discoverTask?.cancel()
+        discoverTask = nil
+        isDiscovering = false
         discovery = nil
     }
 
-    /// Adds newly discovered endpoints while preserving local edits, and keeps
-    /// the user's manual entries untouched.
     private func mergeDiscovered(_ discovered: [ProbeEndpoint]) {
-        var byKey: [String: Int] = [:]
+        var byKey: [String: [Int]] = [:]
         for (index, endpoint) in state.endpoints.enumerated() {
-            byKey[endpoint.dedupeKey] = index
+            byKey[endpoint.dedupeKey, default: []].append(index)
         }
         for endpoint in discovered {
-            if let index = byKey[endpoint.dedupeKey] {
+            let candidates = byKey[endpoint.dedupeKey] ?? []
+            let fp = endpoint.credentialFingerprint
+            let matchIndex = candidates.first { idx in
+                let existingFP = state.endpoints[idx].credentialFingerprint
+                return existingFP == nil || fp == nil || existingFP == fp
+            }
+            if let index = matchIndex {
                 var existing = state.endpoints[index]
-                // Refresh what discovery owns, keep what the user changed.
                 existing.baseURL = endpoint.baseURL
                 existing.auth = endpoint.auth.secret.isNone ? existing.auth : endpoint.auth
                 existing.declaredContextWindow = existing.declaredContextWindow ?? endpoint.declaredContextWindow
@@ -242,7 +270,7 @@ final class AppModel: ObservableObject {
                 existing.updatedAt = Date()
                 state.endpoints[index] = existing
             } else {
-                byKey[endpoint.dedupeKey] = state.endpoints.count
+                byKey[endpoint.dedupeKey, default: []].append(state.endpoints.count)
                 state.endpoints.append(endpoint)
             }
         }
@@ -258,53 +286,76 @@ final class AppModel: ObservableObject {
 
     func run(_ endpoint: ProbeEndpoint) {
         guard runningID == nil else { return }
+        runTask = Task { [weak self] in
+            await self?.executeRun(endpoint)
+        }
+    }
+
+    private func executeRun(_ endpoint: ProbeEndpoint) async {
+        let token = UUID()
+        activeRunToken = token
         runningID = endpoint.id
         progress = nil
+
         let engine = ProbeEngine()
         currentEngine = engine
         let plan = self.plan
         let cache = state.cache
 
-        runTask = Task { [weak self] in
-            guard let model = self else { return }
-            let report = await engine.run(endpoint: endpoint, plan: plan, cache: cache) { update in
-                Task { @MainActor in
-                    guard model.runningID == endpoint.id else { return }
-                    model.progress = update
-                }
+        let report = await engine.run(endpoint: endpoint, plan: plan, cache: cache) { [weak self] update in
+            Task { @MainActor [weak self] in
+                guard let self, self.activeRunToken == token, self.runningID == endpoint.id else { return }
+                self.progress = update
             }
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.reports[endpoint.id] = report
-                self.state.cache.store(report)
-                self.appendHistory(report)
-                self.runningID = nil
-                self.progress = nil
-                self.currentEngine = nil
-                self.save()
-            }
+        }
+
+        guard activeRunToken == token, !Task.isCancelled else { return }
+        let endpointStillExists = state.endpoints.contains(where: { $0.id == endpoint.id })
+        if endpointStillExists {
+            reports[endpoint.id] = report
+            state.cache.store(report)
+            appendHistory(report)
+            save()
+        }
+        if activeRunToken == token {
+            activeRunToken = nil
+            runningID = nil
+            progress = nil
+            currentEngine = nil
+            runTask = nil
         }
     }
 
     func runAll() {
         guard runningID == nil else { return }
-        let targets = state.endpoints
-        Task { [weak self] in
-            guard let model = self else { return }
+        let targets = state.endpoints.filter(\.enabled)
+        guard !targets.isEmpty else {
+            banner = Banner(
+                kind: .info,
+                title: L10n.t("没有可探测的端点", "No enabled endpoints"),
+                message: L10n.t("所有端点都已停用，或列表为空。", "All endpoints are disabled or the list is empty.")
+            )
+            return
+        }
+        batchTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.batchTask = nil }
             for endpoint in targets {
-                guard model.runningID == nil else { break }
-                model.run(endpoint)
-                // Wait for the current run to finish before starting the next.
-                while model.runningID != nil {
-                    try? await Task.sleep(nanoseconds: 200_000_000)
-                }
+                if Task.isCancelled { break }
+                guard self.state.endpoints.contains(where: { $0.id == endpoint.id && $0.enabled }) else { continue }
+                await self.executeRun(endpoint)
             }
         }
     }
 
     func cancelRun() {
+        activeRunToken = nil
         currentEngine?.cancel()
+        currentEngine = nil
         runTask?.cancel()
+        runTask = nil
+        batchTask?.cancel()
+        batchTask = nil
         runningID = nil
         progress = nil
     }
@@ -319,7 +370,6 @@ final class AppModel: ObservableObject {
         )
         var list = state.history[report.endpoint.dedupeKey] ?? []
         list.append(sample)
-        // Keep the file small: the last 60 runs per endpoint is plenty for a chart.
         if list.count > 60 { list.removeFirst(list.count - 60) }
         state.history[report.endpoint.dedupeKey] = list
     }
@@ -339,12 +389,12 @@ final class AppModel: ObservableObject {
 
     func beginAdd() {
         editorTarget = ProbeEndpoint(
-            name: L10n.t("新端点", "New endpoint"),
+            name: "",
             provider: .custom,
             wireAPI: .openAIChat,
             baseURL: "http://127.0.0.1:11434/v1",
             model: "llama3.1",
-            tags: [L10n.t("手动添加", "Manual")]
+            tags: ["Manual"]
         )
         showEditor = true
     }
@@ -354,11 +404,26 @@ final class AppModel: ObservableObject {
         showEditor = true
     }
 
+    func toggleEnabled(_ endpoint: ProbeEndpoint) {
+        guard let index = state.endpoints.firstIndex(where: { $0.id == endpoint.id }) else { return }
+        state.endpoints[index].enabled.toggle()
+        state.endpoints[index].updatedAt = Date()
+        save()
+    }
+
     func commitEditor(_ endpoint: ProbeEndpoint) {
         var value = endpoint
         value.updatedAt = Date()
         if let index = state.endpoints.firstIndex(where: { $0.id == value.id }) {
+            let previous = state.endpoints[index]
             state.endpoints[index] = value
+            if previous.baseURL != value.baseURL
+                || previous.model != value.model
+                || previous.wireAPI != value.wireAPI
+                || previous.auth != value.auth
+                || previous.extraHeaders != value.extraHeaders {
+                reports[value.id] = nil
+            }
         } else {
             state.endpoints.append(value)
         }
@@ -368,6 +433,9 @@ final class AppModel: ObservableObject {
     }
 
     func delete(_ endpoint: ProbeEndpoint) {
+        if runningID == endpoint.id {
+            cancelRun()
+        }
         state.endpoints.removeAll { $0.id == endpoint.id }
         reports[endpoint.id] = nil
         if selection == endpoint.id { selection = state.endpoints.first?.id }
@@ -386,6 +454,7 @@ final class AppModel: ObservableObject {
     }
 
     func removeAll() {
+        cancelRun()
         state.endpoints.removeAll()
         reports.removeAll()
         selection = nil
@@ -396,7 +465,13 @@ final class AppModel: ObservableObject {
 
     func save() {
         state.selectedID = selection
-        _ = EndpointStoreFile.save(state)
+        if !EndpointStoreFile.save(state) {
+            banner = Banner(
+                kind: .error,
+                title: L10n.t("保存失败", "Save failed"),
+                message: L10n.t("无法安全写入本机状态文件。", "Could not securely write the local state file.")
+            )
+        }
     }
 
     var stateFileURL: URL { EndpointStoreFile.stateURL }
@@ -408,14 +483,19 @@ final class AppModel: ObservableObject {
     }
 }
 
-/// Renders a report as Markdown or JSON for sharing.
+/// Renders a report as Markdown for sharing.
 enum ReportExporter {
     static func markdown(_ report: EndpointReport, history: [HistorySample]) -> String {
+        var secrets: [String] = []
+        if let resolved = SecretResolver.resolve(report.endpoint.auth.secret) { secrets.append(resolved) }
+        secrets.append(contentsOf: report.endpoint.extraHeaders.values)
+        secrets.append(contentsOf: report.endpoint.auth.extraHeaders.values)
+
         var lines: [String] = []
-        lines.append(L10n.t("# LLMProbe 报告 · \(report.endpoint.name)", "# LLMProbe report · \(report.endpoint.name)"))
+        lines.append(L10n.t("# LLMProbe 报告 · \(Redactor.scrub(report.endpoint.name, knownSecrets: secrets))", "# LLMProbe report · \(Redactor.scrub(report.endpoint.name, knownSecrets: secrets))"))
         lines.append("")
         lines.append(L10n.t("- 协议：\(report.endpoint.wireAPI.localizedName)", "- Protocol: \(report.endpoint.wireAPI.localizedName)"))
-        lines.append(L10n.t("- Base URL：`\(report.endpoint.baseURL)`", "- Base URL: `\(report.endpoint.baseURL)`"))
+        lines.append(L10n.t("- Base URL：`\(Redactor.scrubURL(report.endpoint.baseURL, knownSecrets: secrets))`", "- Base URL: `\(Redactor.scrubURL(report.endpoint.baseURL, knownSecrets: secrets))`"))
         lines.append(L10n.t("- 模型：`\(report.endpoint.model)`", "- Model: `\(report.endpoint.model)`"))
         if let origin = report.endpoint.origin { lines.append(L10n.t("- 来源：\(origin.shortDescription)", "- Source: \(origin.shortDescription)")) }
         lines.append(L10n.t("- 结论：**\(report.verdict.localizedName)**", "- Verdict: **\(report.verdict.localizedName)**"))
@@ -430,7 +510,7 @@ enum ReportExporter {
         lines.append(L10n.t("| 探针 | 状态 | 结果 | 耗时 | tokens |", "| Probe | Status | Result | Duration | tokens |"))
         lines.append("| --- | --- | --- | --- | --- |")
         for outcome in report.outcomes {
-            let detail = outcome.summary.replacingOccurrences(of: "|", with: "\\|")
+            let detail = Redactor.scrub(outcome.summary, knownSecrets: secrets).replacingOccurrences(of: "|", with: "\\|")
             lines.append("| \(outcome.kind.localizedName) | \(outcome.status.localizedName) | \(detail) | \(Fmt.duration(outcome.durationMS)) | \(outcome.metrics.totalTokens) |")
         }
         lines.append("")

@@ -5,36 +5,66 @@ import Foundation
 /// The env-block parser is shared with the CC Switch reader, which stores the
 /// same `ANTHROPIC_*` block for every Claude-family provider it manages.
 public enum ClaudeCodeConfigReader {
+    private static let allEnvKeys = [
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "ANTHROPIC_DEFAULT_FABLE_MODEL",
+        "CLAUDE_CODE_SUBAGENT_MODEL",
+    ]
+
     public static func read(environment: [String: String] = ProcessInfo.processInfo.environment) -> (endpoints: [ProbeEndpoint], source: DiscoverySource) {
         let home = PathTools.homeDirectory
         let primary = home + "/.claude/settings.json"
         let identifier = "claude-code"
         let name = "Claude Code"
+        let candidatePaths = [home + "/.claude.json", primary, home + "/.claude/settings.local.json"]
 
         var merged: [String: Any] = [:]
         var foundPaths: [String] = []
-        for path in [primary, home + "/.claude/settings.local.json", home + "/.claude.json"] {
-            guard let object = PathTools.readJSON(path) as? [String: Any] else { continue }
+        var existingCount = 0
+        for path in candidatePaths {
+            guard PathTools.isReadableFile(path) else { continue }
+            existingCount += 1
+            guard let text = PathTools.readText(path),
+                  let object = MiniJSONC.parse(text) else { continue }
             foundPaths.append(path)
             if let env = object["env"] as? [String: Any] {
                 for (key, value) in env { merged[key] = value }
             }
-            for key in ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"] {
+            for key in allEnvKeys {
                 if let value = object[key] { merged[key] = value }
             }
         }
 
-        guard !foundPaths.isEmpty else {
+        if existingCount == 0 {
             return ([], DiscoverySource(id: identifier, name: name, path: primary, status: .notFound))
+        }
+        if foundPaths.isEmpty {
+            return ([], DiscoverySource(id: identifier, name: name, path: primary, status: .unreadable))
         }
 
         // Environment variables override files, matching Claude Code's own order.
-        for key in ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"] {
+        for key in allEnvKeys {
             if let value = environment[key], !value.isEmpty { merged[key] = value }
         }
 
-        let origin = EndpointOrigin(sourceID: identifier, displayName: name, path: foundPaths.first, pointer: "env")
+        let origin = EndpointOrigin(sourceID: identifier, displayName: name, path: foundPaths.last, pointer: "env")
         let endpoints = endpoints(fromEnv: merged, origin: origin, label: name)
+        guard !endpoints.isEmpty else {
+            return ([], DiscoverySource(
+                id: identifier,
+                name: name,
+                path: foundPaths.joined(separator: ", "),
+                status: .unsupported,
+                endpointCount: 0,
+                message: L10n.pick(zh: "未配置自定义 Base URL 或 API 凭据（可能使用 OAuth 登录）。", en: "No custom base URL or API credential configured (may use OAuth).")
+            ))
+        }
         let baseURL = stringValue(merged["ANTHROPIC_BASE_URL"]) ?? "https://api.anthropic.com"
 
         return (endpoints, DiscoverySource(
@@ -43,7 +73,7 @@ public enum ClaudeCodeConfigReader {
             path: foundPaths.joined(separator: ", "),
             status: .found,
             endpointCount: endpoints.count,
-            message: "Base URL: \(baseURL)"
+            message: "Base URL: \(Redactor.scrubURL(baseURL))"
         ))
     }
 
@@ -54,18 +84,17 @@ public enum ClaudeCodeConfigReader {
         label: String,
         defaultBaseURL: String = "https://api.anthropic.com"
     ) -> [ProbeEndpoint] {
-        let baseURL = stringValue(env["ANTHROPIC_BASE_URL"]) ?? defaultBaseURL
+        let explicitBase = stringValue(env["ANTHROPIC_BASE_URL"])
+        let baseURL = explicitBase ?? defaultBaseURL
         let provider = ProviderInference.kind(from: baseURL, baseURL: baseURL)
 
-        let secret: SecretSource
+        let auth: AuthConfig
         if let token = stringValue(env["ANTHROPIC_AUTH_TOKEN"]) {
-            secret = .inline(token)
+            auth = AuthConfig(style: .bearer, secret: .inline(token))
         } else if let key = stringValue(env["ANTHROPIC_API_KEY"]) {
-            secret = .inline(key)
-        } else if let key = stringValue(env["ANTHROPIC_API_KEY"]) {
-            secret = .inline(key)
+            auth = AuthConfig(style: .header, headerName: "x-api-key", secret: .inline(key))
         } else {
-            secret = .none
+            auth = AuthConfig(style: .header, headerName: "x-api-key", secret: .none)
         }
 
         let modelKeys = [
@@ -80,11 +109,13 @@ public enum ClaudeCodeConfigReader {
         for key in modelKeys {
             if let text = stringValue(env[key]), !text.isEmpty { models.append(text) }
         }
+        if explicitBase == nil && auth.secret.isNone && models.isEmpty {
+            return []
+        }
         if models.isEmpty { models = ["claude-sonnet-4-5"] }
 
         var seen = Set<String>()
         let uniqueModels = models.filter { seen.insert($0).inserted }
-        let auth = AuthConfig(style: .header, headerName: "x-api-key", secret: secret)
 
         return uniqueModels.map { model in
             ProbeEndpoint(

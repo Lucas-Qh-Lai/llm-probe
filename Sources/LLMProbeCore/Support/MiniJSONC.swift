@@ -13,7 +13,16 @@ public enum MiniJSONC {
     }
 
     static func strippingCommentsAndTrailingCommas(_ text: String) -> String {
+        // Pass 1: strip line and block comments outside string literals so
+        // trailing commas followed by comments (`1, // note\n}`) are exposed cleanly.
+        let withoutComments = strippingComments(text)
+        // Pass 2: strip trailing commas before `}` or `]` outside string literals.
+        return strippingTrailingCommas(withoutComments)
+    }
+
+    private static func strippingComments(_ text: String) -> String {
         var output = ""
+        output.reserveCapacity(text.count)
         var inString = false
         var escaped = false
         var inLineComment = false
@@ -69,6 +78,40 @@ public enum MiniJSONC {
             if character == "/", next == "*" {
                 inBlockComment = true
                 index += 2
+                continue
+            }
+            output.append(character)
+            index += 1
+        }
+        return output
+    }
+
+    private static func strippingTrailingCommas(_ text: String) -> String {
+        var output = ""
+        output.reserveCapacity(text.count)
+        var inString = false
+        var escaped = false
+        let characters = Array(text)
+        var index = 0
+
+        while index < characters.count {
+            let character = characters[index]
+            if inString {
+                output.append(character)
+                if escaped {
+                    escaped = false
+                } else if character == "\\" {
+                    escaped = true
+                } else if character == "\"" {
+                    inString = false
+                }
+                index += 1
+                continue
+            }
+            if character == "\"" {
+                inString = true
+                output.append(character)
+                index += 1
                 continue
             }
             if character == "," {

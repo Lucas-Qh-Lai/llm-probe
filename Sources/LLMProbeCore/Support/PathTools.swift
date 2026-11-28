@@ -7,17 +7,46 @@ public enum PathTools {
         return NSHomeDirectory()
     }
 
-    /// Expands a leading `~` and any environment variable form `$VAR`.
-    public static func expand(_ path: String) -> String {
-        var value = (path as NSString).expandingTildeInPath
-        let environment = ProcessInfo.processInfo.environment
-        if value.contains("$") {
-            for (key, replacement) in environment.sorted(by: { $0.key.count > $1.key.count }) {
-                value = value.replacingOccurrences(of: "$\(key)", with: replacement)
-                value = value.replacingOccurrences(of: "${\(key)}", with: replacement)
-            }
+    /// Expands a leading `~` and any environment variable form `$VAR` or `${VAR}` in a single pass.
+    public static func expand(_ path: String, environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
+        let home = environment["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? homeDirectory
+        var value = path
+        if value == "~" {
+            value = home
+        } else if value.hasPrefix("~/") {
+            value = home + String(value.dropFirst(1))
+        } else if value.hasPrefix("~") {
+            value = (value as NSString).expandingTildeInPath
         }
-        return value
+        guard value.contains("$"),
+              let regex = try? NSRegularExpression(pattern: #"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"#) else {
+            return value
+        }
+        let ns = value as NSString
+        let matches = regex.matches(in: value, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return value }
+        var out = ""
+        var cursor = 0
+        for match in matches {
+            let range = match.range
+            if range.location > cursor {
+                out += ns.substring(with: NSRange(location: cursor, length: range.location - cursor))
+            }
+            let braceRange = match.range(at: 1)
+            let bareRange = match.range(at: 2)
+            let keyRange = braceRange.location != NSNotFound ? braceRange : bareRange
+            let key = ns.substring(with: keyRange)
+            if let replacement = environment[key] {
+                out += replacement
+            } else {
+                out += ns.substring(with: range)
+            }
+            cursor = range.location + range.length
+        }
+        if cursor < ns.length {
+            out += ns.substring(from: cursor)
+        }
+        return out
     }
 
     /// `~/Library/...` style short form, for display only.
@@ -43,9 +72,14 @@ public enum PathTools {
         return base.appendingPathComponent(appName, isDirectory: true)
     }
 
-    /// True when the file exists and is readable.
+    /// True when the regular file exists and is readable (directories return false).
     public static func isReadableFile(_ path: String) -> Bool {
         let expanded = expand(path)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: expanded, isDirectory: &isDirectory),
+              !isDirectory.boolValue else {
+            return false
+        }
         return FileManager.default.isReadableFile(atPath: expanded)
     }
 

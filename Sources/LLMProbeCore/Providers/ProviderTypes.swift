@@ -176,6 +176,7 @@ public enum StreamEvent: Sendable {
     case reasoningDelta(String)
     case toolCallDelta(index: Int, id: String?, name: String?, argumentsFragment: String?)
     case usage(UsageReport)
+    case error(String)
     case completed(finishReason: String?)
 }
 

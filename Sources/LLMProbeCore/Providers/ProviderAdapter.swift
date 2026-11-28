@@ -66,7 +66,6 @@ public enum URLTools {
         }
         let suffix = path.hasPrefix("/") ? path : "/" + path
         components.path = basePath + suffix
-        components.query = nil
         return components.url ?? base
     }
 
@@ -74,7 +73,12 @@ public enum URLTools {
     public static func applying(queryItems: [URLQueryItem], to url: URL) -> URL {
         guard !queryItems.isEmpty else { return url }
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
-        components.queryItems = (components.queryItems ?? []) + queryItems
+        var existing = components.queryItems ?? []
+        let existingNames = Set(existing.map(\.name))
+        for item in queryItems where !existingNames.contains(item.name) {
+            existing.append(item)
+        }
+        components.queryItems = existing.isEmpty ? nil : existing
         return components.url ?? url
     }
 
@@ -173,8 +177,9 @@ enum OpenAICompatible {
             || lowered.hasPrefix("o3")
             || lowered.hasPrefix("o4")
             || lowered.contains("gpt-5")
-            || lowered.contains("/o1-")
-            || lowered.contains("/o3-")
+            || lowered.contains("/o1")
+            || lowered.contains("/o3")
+            || lowered.contains("/o4")
         return needsCompletionTokens ? "max_completion_tokens" : "max_tokens"
     }
 
@@ -219,6 +224,7 @@ final class OpenAIStyleStreamDecoder: ProviderStreamDecoder {
     private var accumulatedText = ""
     private var accumulatedReasoning = ""
     private var toolCalls: [Int: (id: String?, name: String?, arguments: String)] = [:]
+    private var itemIDToIndex: [String: Int] = [:]
     private var usage: UsageReport = .none
     private var finishReason: String?
     private var isDone = false
@@ -257,6 +263,9 @@ final class OpenAIStyleStreamDecoder: ProviderStreamDecoder {
 
     private func consumeChat(_ object: [String: Any]) -> [StreamEvent] {
         var events: [StreamEvent] = []
+        if let error = JSONBody.errorPayload(object) {
+            return [.error(AdapterError.describe(error))]
+        }
         if let usageObject = object["usage"] as? [String: Any] {
             let parsed = OpenAICompatible.usage(from: usageObject)
             if parsed.total > 0 {
@@ -301,8 +310,19 @@ final class OpenAIStyleStreamDecoder: ProviderStreamDecoder {
 
     private func consumeResponses(_ object: [String: Any], eventName: String?) -> [StreamEvent] {
         var events: [StreamEvent] = []
+        if let error = JSONBody.errorPayload(object) {
+            return [.error(AdapterError.describe(error))]
+        }
         let type = (object["type"] as? String) ?? eventName ?? ""
         switch type {
+        case "error":
+            let message = (object["message"] as? String) ?? AdapterError.describe(object)
+            return [.error(message)]
+        case "response.failed":
+            let resp = object["response"] as? [String: Any]
+            let err = resp.flatMap { JSONBody.errorPayload($0) }
+            let message = err.map { AdapterError.describe($0) } ?? "Response failed."
+            return [.error(message)]
         case "response.output_text.delta":
             if let delta = object["delta"] as? String, !delta.isEmpty {
                 accumulatedText += delta
@@ -318,13 +338,16 @@ final class OpenAIStyleStreamDecoder: ProviderStreamDecoder {
                (item["type"] as? String) == "function_call",
                let name = item["name"] as? String {
                 let index = toolCalls.count
-                let id = item["call_id"] as? String
-                toolCalls[index] = (id, name, "")
-                events.append(.toolCallDelta(index: index, id: id, name: name, argumentsFragment: nil))
+                let callID = item["call_id"] as? String
+                let itemID = item["id"] as? String
+                if let itemID, !itemID.isEmpty { itemIDToIndex[itemID] = index }
+                if let callID, !callID.isEmpty { itemIDToIndex[callID] = index }
+                toolCalls[index] = (callID ?? itemID, name, "")
+                events.append(.toolCallDelta(index: index, id: callID ?? itemID, name: name, argumentsFragment: nil))
             }
         case "response.function_call_arguments.delta":
             let itemID = object["item_id"] as? String
-            let index = toolCalls.first(where: { $0.value.id == itemID })?.key ?? (toolCalls.count - 1)
+            let index = itemID.flatMap { itemIDToIndex[$0] } ?? toolCalls.first(where: { $0.value.id == itemID })?.key ?? (toolCalls.count - 1)
             if let delta = object["delta"] as? String, index >= 0, var entry = toolCalls[index] {
                 entry.arguments += delta
                 toolCalls[index] = entry

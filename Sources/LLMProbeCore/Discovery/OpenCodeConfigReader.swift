@@ -1,25 +1,35 @@
 import Foundation
 
-/// Reads OpenCode configuration (`~/.config/opencode/opencode.json` plus the
-/// credential store in `~/.local/share/opencode/auth.json`).
+/// Reads OpenCode configuration (`~/.config/opencode/opencode.json[c]`, `~/.local/share/opencode/auth.json`).
 public enum OpenCodeConfigReader {
     public static func read(environment: [String: String] = ProcessInfo.processInfo.environment) -> (endpoints: [ProbeEndpoint], source: DiscoverySource) {
         let home = PathTools.homeDirectory
-        let configPath = environment["XDG_CONFIG_HOME"].map { "\($0)/opencode/opencode.json" }
-            ?? home + "/.config/opencode/opencode.json"
-        let alternate = home + "/.opencode/opencode.json"
+        let xdgConfig = environment["XDG_CONFIG_HOME"].flatMap { $0.isEmpty ? nil : PathTools.expand($0, environment: environment) }
+        let xdgData = environment["XDG_DATA_HOME"].flatMap { $0.isEmpty ? nil : PathTools.expand($0, environment: environment) }
+        let explicitConfig = environment["OPENCODE_CONFIG"].flatMap { $0.isEmpty ? nil : PathTools.expand($0, environment: environment) }
+
+        let configDir = xdgConfig ?? (home + "/.config")
+        let candidates = [
+            explicitConfig,
+            configDir + "/opencode/opencode.jsonc",
+            configDir + "/opencode/opencode.json",
+            home + "/.opencode/opencode.jsonc",
+            home + "/.opencode/opencode.json",
+        ].compactMap { $0 }
+
         let identifier = "opencode"
         let name = "OpenCode"
-
-        var path = configPath
-        if !PathTools.isReadableFile(path), PathTools.isReadableFile(alternate) { path = alternate }
-        guard let object = PathTools.readJSON(path) as? [String: Any] else {
-            return ([], DiscoverySource(id: identifier, name: name, path: configPath, status: .notFound))
+        guard let path = candidates.first(where: { PathTools.isReadableFile($0) }) else {
+            return ([], DiscoverySource(id: identifier, name: name, path: configDir + "/opencode/opencode.json", status: .notFound))
+        }
+        guard let text = PathTools.readText(path),
+              let object = MiniJSONC.parse(text) else {
+            return ([], DiscoverySource(id: identifier, name: name, path: path, status: .unreadable))
         }
 
-        let authPath = environment["XDG_DATA_HOME"].map { "\($0)/opencode/auth.json" }
-            ?? home + "/.local/share/opencode/auth.json"
-        let authStore = (PathTools.readJSON(authPath) as? [String: Any]) ?? [:]
+        let authPath = (xdgData ?? (home + "/.local/share")) + "/opencode/auth.json"
+        let authStore = (PathTools.readText(authPath).flatMap { MiniJSONC.parse($0) }) ?? [:]
+        let rootModel = object["model"] as? String
 
         var result: [ProbeEndpoint] = []
         let providers = object["provider"] as? [String: Any] ?? [:]
@@ -31,6 +41,7 @@ public enum OpenCodeConfigReader {
                 providerID: providerID,
                 origin: origin,
                 credential: credential(for: providerID, store: authStore),
+                rootModelHint: rootModel,
                 label: name
             ))
         }
@@ -41,7 +52,7 @@ public enum OpenCodeConfigReader {
             path: path,
             status: result.isEmpty ? .unsupported : .found,
             endpointCount: result.count,
-            message: result.isEmpty ? "No provider with a baseURL was found." : nil
+            message: result.isEmpty ? L10n.pick(zh: "未找到带 baseURL 的 provider。", en: "No provider with a baseURL was found.") : nil
         ))
     }
 
@@ -52,6 +63,7 @@ public enum OpenCodeConfigReader {
         providerID: String,
         origin: EndpointOrigin,
         credential: String? = nil,
+        rootModelHint: String? = nil,
         label: String
     ) -> [ProbeEndpoint] {
         let options = table["options"] as? [String: Any] ?? table
@@ -72,10 +84,10 @@ public enum OpenCodeConfigReader {
         let wireAPI = ProviderInference.wireAPI(hint: wireHint, provider: provider, baseURL: baseURL)
 
         let secret: SecretSource
-        if let inline = (options["apiKey"] as? String) ?? (options["api_key"] as? String) {
-            secret = .inline(inline)
-        } else if let credential {
-            secret = .inline(credential)
+        if let rawInline = (options["apiKey"] as? String) ?? (options["api_key"] as? String), !rawInline.isEmpty {
+            secret = parseSecretExpression(rawInline)
+        } else if let credential, !credential.isEmpty {
+            secret = parseSecretExpression(credential)
         } else {
             secret = .none
         }
@@ -96,7 +108,18 @@ public enum OpenCodeConfigReader {
         if let modelTable = table["models"] as? [String: Any] {
             models = modelTable.keys.sorted()
         }
-        if let single = table["model"] as? String, !single.isEmpty { models.insert(single, at: 0) }
+        if let single = table["model"] as? String, !single.isEmpty {
+            models.insert(single, at: 0)
+        }
+        if models.isEmpty, let rootModelHint, !rootModelHint.isEmpty {
+            let prefix = providerID + "/"
+            if rootModelHint.hasPrefix(prefix) {
+                let suffix = String(rootModelHint.dropFirst(prefix.count))
+                if !suffix.isEmpty { models.append(suffix) }
+            }
+        }
+        var seen = Set<String>()
+        models = models.filter { !$0.isEmpty && seen.insert($0).inserted }
         if models.isEmpty { return [] }
 
         return models.map { model in
@@ -112,6 +135,25 @@ public enum OpenCodeConfigReader {
                 tags: [label]
             )
         }
+    }
+
+    private static func parseSecretExpression(_ raw: String) -> SecretSource {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{env:"), trimmed.hasSuffix("}") {
+            let envName = String(trimmed.dropFirst(5).dropLast()).trimmingCharacters(in: .whitespaces)
+            if !envName.isEmpty { return .environment(envName) }
+        }
+        if trimmed.hasPrefix("${"), trimmed.hasSuffix("}") {
+            let envName = String(trimmed.dropFirst(2).dropLast()).trimmingCharacters(in: .whitespaces)
+            if !envName.isEmpty { return .environment(envName) }
+        }
+        if trimmed.hasPrefix("$"), trimmed.count > 1 {
+            let envName = String(trimmed.dropFirst())
+            if envName.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) {
+                return .environment(envName)
+            }
+        }
+        return .inline(trimmed)
     }
 
     /// opencode keeps raw keys in `auth.json` under the provider id.

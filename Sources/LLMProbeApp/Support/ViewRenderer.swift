@@ -3,13 +3,6 @@ import AppKit
 import LLMProbeCore
 
 /// Renders an app view straight into a PNG, without a visible window.
-///
-/// Used by `scripts/render_layout_check.sh`. `ImageRenderer` draws in process,
-/// so the check works on a machine whose screen is locked — a state where
-/// `screencapture` refuses and `CGWindowList` reports unusable window geometry.
-/// It is a layout regression tool, not a screenshot pipeline: the published
-/// screenshots still come from `scripts/capture_screenshots.sh`, which needs a
-/// real window and an unlocked screen.
 @MainActor
 enum ViewRenderer {
     /// Handles `--render-view <name> --render-to <path> [--render-size WxH]`.
@@ -22,12 +15,19 @@ enum ViewRenderer {
             exit(2)
         }
         let size = parseSize(value(of: "--render-size", in: arguments)) ?? NSSize(width: 1080, height: 680)
-        // The appearance is already applied by AppDelegate from `--appearance`;
-        // `LLM_PROBE_RENDER_APPEARANCE` overrides it for a one-off layout check.
+        var effectiveAppearance = AppModel.shared.appearance
         if let raw = ProcessInfo.processInfo.environment["LLM_PROBE_RENDER_APPEARANCE"],
            let override = AppAppearance(commandLineValue: raw) {
-            NSApp.appearance = AppearanceController.nsAppearance(for: override)
+            effectiveAppearance = override
+            NSApp?.appearance = AppearanceController.nsAppearance(for: override)
         }
+        let colorScheme: ColorScheme? = {
+            switch effectiveAppearance {
+            case .light: return .light
+            case .dark: return .dark
+            case .system: return nil
+            }
+        }()
 
         let content: AnyView
         switch name {
@@ -40,7 +40,16 @@ enum ViewRenderer {
             exit(2)
         }
 
-        let renderer = ImageRenderer(content: content.frame(width: size.width, height: size.height))
+        let bgColor: Color = (colorScheme == .dark)
+            ? Color(red: 0.118, green: 0.118, blue: 0.125)
+            : Color(red: 1.0, green: 1.0, blue: 1.0)
+        let themed: AnyView = if let colorScheme {
+            AnyView(content.background(bgColor).environment(\.colorScheme, colorScheme))
+        } else {
+            AnyView(content.background(Color(nsColor: .windowBackgroundColor)))
+        }
+
+        let renderer = ImageRenderer(content: themed.frame(width: size.width, height: size.height))
         renderer.scale = 2
         guard let image = renderer.cgImage,
               let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {

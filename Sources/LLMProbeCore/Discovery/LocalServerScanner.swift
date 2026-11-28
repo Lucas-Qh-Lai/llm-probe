@@ -49,13 +49,25 @@ public enum LocalServerScanner {
             timeout: timeout
         )
         guard let payload = try? await client.send(request) else { return nil }
-        // 404 means something else owns the port; 401/403 means a server is there.
-        guard payload.status != 404, payload.status < 500 else { return nil }
-
         var models: [String] = []
-        if payload.isSuccess, let object = JSONBody.object(payload.body) {
-            let array = (object["data"] as? [[String: Any]]) ?? (object["models"] as? [[String: Any]]) ?? []
+        let jsonObject = JSONBody.object(payload.body)
+        if payload.isSuccess {
+            // Require a valid OpenAI/Ollama JSON model list so non-LLM web dashboards aren't mistaken for LLM servers.
+            guard let object = jsonObject,
+                  let array = (object["data"] as? [[String: Any]]) ?? (object["models"] as? [[String: Any]]) else {
+                return nil
+            }
             models = array.compactMap { ($0["id"] as? String) ?? ($0["name"] as? String) }
+        } else if payload.status == 401 || payload.status == 403 {
+            // Reject non-LLM system services (e.g. macOS AirPlay Receiver on :5000 returning empty 403).
+            let contentType = payload.headerValue("content-type")?.lowercased() ?? ""
+            let server = payload.headerValue("server")?.lowercased() ?? ""
+            if server.contains("airtunes") || server.contains("airplay") { return nil }
+            let hasJSONError = jsonObject != nil || contentType.contains("json")
+            let hasAuthChallenge = payload.headerValue("www-authenticate") != nil
+            guard hasJSONError || hasAuthChallenge else { return nil }
+        } else {
+            return nil
         }
         let auth: AuthConfig = candidate.requiresKey
             ? AuthConfig(style: .bearer, secret: .environment("LLM_PROBE_LOCAL_KEY"))

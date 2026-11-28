@@ -23,10 +23,11 @@ func printUsage() {
     LLMProbe \(LLMProbeVersion.short) — local upstream health, speed and capability probe
 
     USAGE
-    llmprobe discover [--json] [--no-local] [--no-env]
+      llmprobe discover [--json] [--no-local] [--no-env]
       llmprobe import [--no-local] [--no-env]
-      llmprobe probe --index <n> [--plan free|quick|deep] [--json] [--context-search]
-      llmprobe probe --all [--plan quick] [--json]
+      llmprobe probe --index <n> [--plan free|quick|deep] [--json] [--context-search] [--no-local] [--no-env]
+      llmprobe probe --id <uuid> [--plan free|quick|deep] [--json] [--context-search]
+      llmprobe probe --all [--plan quick] [--json] [--no-local] [--no-env]
       llmprobe probe --url <base-url> --model <model> [options]
       llmprobe list-sources
       llmprobe selftest [--json]
@@ -77,46 +78,82 @@ func severity(_ verdict: HealthVerdict) -> Int {
 }
 
 func fail(_ message: String, code: Int32 = 2) -> Never {
-    FileHandle.standardError.write(Data((message + "\n").utf8))
+    FileHandle.standardError.write(Data((Redactor.scrub(message) + "\n").utf8))
     exit(code)
 }
 
 struct Options {
     var flags: Set<String> = []
     var values: [String: String] = [:]
+    var positional: [String] = []
 
     init(_ raw: [String]) {
         var index = 0
-        let valueFlags: Set<String> = ["url", "model", "wire", "key", "key-env", "plan", "index", "samples", "timeout", "context-upper", "name"]
+        let valueFlags: Set<String> = [
+            "url", "model", "wire", "key", "key-env", "plan",
+            "index", "id", "samples", "timeout", "context-upper", "name",
+        ]
         while index < raw.count {
             let token = raw[index]
-            guard token.hasPrefix("--") else { index += 1; continue }
-            let name = String(token.dropFirst(2))
-            if valueFlags.contains(name) {
-                if index + 1 < raw.count {
-                    values[name] = raw[index + 1]
-                    index += 2
-                    continue
-                }
-                fail("Missing value for --\(name)")
+            if token == "-h" {
+                flags.insert("h")
+                index += 1
+                continue
             }
-            flags.insert(name)
+            if token == "-v" {
+                flags.insert("v")
+                index += 1
+                continue
+            }
+            if token.hasPrefix("--") {
+                let rawName = String(token.dropFirst(2))
+                if let eq = rawName.firstIndex(of: "=") {
+                    let name = String(rawName[..<eq])
+                    let val = String(rawName[rawName.index(after: eq)...])
+                    if valueFlags.contains(name) {
+                        values[name] = val
+                        index += 1
+                        continue
+                    }
+                    fail("Unknown option --\(name)")
+                }
+                if valueFlags.contains(rawName) {
+                    if index + 1 < raw.count {
+                        values[rawName] = raw[index + 1]
+                        index += 2
+                        continue
+                    }
+                    fail("Missing value for --\(rawName)")
+                }
+                flags.insert(rawName)
+                index += 1
+                continue
+            }
+            if token.hasPrefix("-"), token.count > 1 {
+                fail("Unknown option \(token). Use long flags such as --help.")
+            }
+            positional.append(token)
             index += 1
         }
     }
 
     func has(_ flag: String) -> Bool { flags.contains(flag) }
     func value(_ key: String) -> String? { values[key] }
-    func int(_ key: String) -> Int? { values[key].flatMap(Int.init) }
-    func double(_ key: String) -> Double? { values[key].flatMap(Double.init) }
+
+    func int(_ key: String) -> Int? {
+        guard let raw = values[key] else { return nil }
+        guard let parsed = Int(raw) else { fail("Invalid integer for --\(key): '\(raw)'") }
+        return parsed
+    }
+
+    func double(_ key: String) -> Double? {
+        guard let raw = values[key] else { return nil }
+        guard let parsed = Double(raw), parsed.isFinite else { fail("Invalid number for --\(key): '\(raw)'") }
+        return parsed
+    }
 }
 
-/// Rejects options a command does not implement.
-///
-/// An ignored typo silently changes what a command does — `llmprobe import
-/// --no-locl` would read the network while the caller believed it asked for a
-/// local-only scan. Every flag a command accepts is therefore listed here on
-/// purpose, and anything else exits with code 2.
+/// Rejects options and stray positional arguments a command does not implement.
 func validate(_ options: Options, command: String, flags: Set<String>, values: Set<String> = []) {
     let unknownFlags = options.flags.subtracting(flags).subtracting(["help", "h"]).sorted().map { "--\($0)" }
     let unknownValues = Set(options.values.keys).subtracting(values).sorted().map { "--\($0)" }
@@ -124,6 +161,10 @@ func validate(_ options: Options, command: String, flags: Set<String>, values: S
     guard unknown.isEmpty else {
         let noun = unknown.count == 1 ? "option" : "options"
         fail("Unknown \(noun) for `\(command)`: \(unknown.joined(separator: ", ")). Run `llmprobe help` for the supported options.")
+    }
+    let extraPositional = options.positional.dropFirst()
+    if !extraPositional.isEmpty {
+        fail("Unexpected argument(s) for `\(command)`: \(extraPositional.joined(separator: " "))")
     }
 }
 
@@ -136,10 +177,19 @@ func plan(from options: Options) -> ProbePlan {
     case "quick": selected = .quick
     default: fail("Unknown plan '\(name)'. Use free, quick or deep.")
     }
-    if let samples = options.int("samples") { selected.speedSamples = max(1, min(10, samples)) }
-    if let timeout = options.double("timeout") { selected.requestTimeout = timeout }
+    if let samples = options.int("samples") {
+        guard samples >= 1 else { fail("--samples must be at least 1") }
+        selected.speedSamples = max(1, min(10, samples))
+    }
+    if let timeout = options.double("timeout") {
+        guard timeout > 0 else { fail("--timeout must be positive") }
+        selected.requestTimeout = timeout
+    }
     if options.has("context-search") { selected.enableContextSearch = true }
-    if let upper = options.int("context-upper") { selected.contextSearchUpperBound = max(2_048, upper) }
+    if let upper = options.int("context-upper") {
+        guard upper >= 1_024 else { fail("--context-upper must be at least 1024") }
+        selected.contextSearchUpperBound = max(2_048, upper)
+    }
     return selected
 }
 
@@ -151,23 +201,35 @@ func wireAPI(from raw: String?) -> WireAPI? {
     case "anthropic-messages", "anthropic", "messages": return .anthropicMessages
     case "google-gemini", "gemini", "google": return .googleGemini
     case "ollama": return .ollamaChat
-    default: return nil
+    default: fail("Unknown wire API '\(raw)'. Use openai-chat, openai-responses, anthropic-messages, google-gemini or ollama.")
     }
 }
 
-func jsonString(_ value: Any) -> String {
-    guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
-          let text = String(data: data, encoding: .utf8) else { return "{}" }
-    return Redactor.scrub(text)
+func secretsFor(_ endpoints: [ProbeEndpoint]) -> [String] {
+    var secrets: [String] = []
+    for endpoint in endpoints {
+        if let resolved = SecretResolver.resolve(endpoint.auth.secret) {
+            secrets.append(resolved)
+        }
+        secrets.append(contentsOf: endpoint.extraHeaders.values)
+        secrets.append(contentsOf: endpoint.auth.extraHeaders.values)
+    }
+    return secrets
 }
 
-func endpointJSON(_ endpoint: ProbeEndpoint) -> [String: Any] {
+func jsonString(_ value: Any, knownSecrets: [String] = []) -> String {
+    guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
+          let text = String(data: data, encoding: .utf8) else { return "{}" }
+    return Redactor.scrub(text, knownSecrets: knownSecrets)
+}
+
+func endpointJSON(_ endpoint: ProbeEndpoint, knownSecrets: [String] = []) -> [String: Any] {
     var object: [String: Any] = [
         "id": endpoint.id.uuidString,
-        "name": endpoint.name,
+        "name": Redactor.scrub(endpoint.name, knownSecrets: knownSecrets),
         "provider": endpoint.provider.rawValue,
         "wire_api": endpoint.wireAPI.rawValue,
-        "base_url": endpoint.baseURL,
+        "base_url": Redactor.scrubURL(endpoint.baseURL, knownSecrets: knownSecrets),
         "model": endpoint.model,
         "auth": endpoint.auth.label,
         "local": endpoint.isLocalHost,
@@ -195,7 +257,7 @@ func displayWidth(_ text: String) -> Int {
     return width
 }
 
-func outcomeLine(_ outcome: ProbeOutcome) -> String {
+func outcomeLine(_ outcome: ProbeOutcome, knownSecrets: [String]) -> String {
     let symbol: String
     switch outcome.status {
     case .passed: symbol = "PASS"
@@ -204,16 +266,12 @@ func outcomeLine(_ outcome: ProbeOutcome) -> String {
     case .unsupported: symbol = "N/A "
     case .skipped: symbol = "SKIP"
     }
-    // `displayName` stays English for logs and JSON; the human report follows the
-    // active language, like every other string on this line. Padding uses
-    // display width so the Chinese column lines up in a terminal: a CJK glyph
-    // occupies two cells, `String.count` counts it as one.
     let name = outcome.kind.localizedName
     let pad = String(repeating: " ", count: max(0, 24 - displayWidth(name)))
-    return "  \(symbol)  \(name)\(pad)\(outcome.summary)"
+    return "  \(symbol)  \(name)\(pad)\(Redactor.scrub(outcome.summary, knownSecrets: knownSecrets))"
 }
 
-func reportJSON(_ report: EndpointReport) -> [String: Any] {
+func reportJSON(_ report: EndpointReport, knownSecrets: [String] = []) -> [String: Any] {
     var capabilities: [String: String] = [:]
     for (capability, level) in report.capabilityMatrix { capabilities[capability.rawValue] = level.rawValue }
     var outcomes: [[String: Any]] = []
@@ -221,7 +279,7 @@ func reportJSON(_ report: EndpointReport) -> [String: Any] {
         var entry: [String: Any] = [
             "kind": outcome.kind.rawValue,
             "status": outcome.status.rawValue,
-            "summary": outcome.summary,
+            "summary": Redactor.scrub(outcome.summary, knownSecrets: knownSecrets),
             "duration_ms": (outcome.durationMS * 10).rounded() / 10,
             "input_tokens": outcome.metrics.inputTokens,
             "output_tokens": outcome.metrics.outputTokens,
@@ -231,13 +289,13 @@ func reportJSON(_ report: EndpointReport) -> [String: Any] {
         if let failure = outcome.failure {
             entry["failure_category"] = failure.category.rawValue
             if let status = failure.httpStatus { entry["http_status"] = status }
-            entry["failure_message"] = failure.message
+            entry["failure_message"] = Redactor.scrub(failure.message, knownSecrets: knownSecrets)
         }
         outcomes.append(entry)
     }
     let metrics = report.totalMetrics
     return [
-        "endpoint": endpointJSON(report.endpoint),
+        "endpoint": endpointJSON(report.endpoint, knownSecrets: knownSecrets),
         "verdict": report.verdict.rawValue,
         "started_at": ISO8601DateFormatter().string(from: report.startedAt),
         "duration_ms": (report.durationMS * 10).rounded() / 10,
@@ -251,17 +309,17 @@ func reportJSON(_ report: EndpointReport) -> [String: Any] {
     ]
 }
 
-func printReport(_ report: EndpointReport, json: Bool) {
+func printReport(_ report: EndpointReport, json: Bool, knownSecrets: [String]) {
     if json {
-        print(jsonString(reportJSON(report)))
+        print(jsonString(reportJSON(report, knownSecrets: knownSecrets), knownSecrets: knownSecrets))
         return
     }
     print("")
-    print("\(report.endpoint.name)")
-    print("  \(report.endpoint.wireAPI.localizedName) · \(report.endpoint.baseURL) · \(report.endpoint.model)")
+    print(Redactor.scrub(report.endpoint.name, knownSecrets: knownSecrets))
+    print("  \(report.endpoint.wireAPI.localizedName) · \(Redactor.scrubURL(report.endpoint.baseURL, knownSecrets: knownSecrets)) · \(report.endpoint.model)")
     if let origin = report.endpoint.origin { print("  from \(origin.shortDescription)") }
     print("")
-    for outcome in report.outcomes { print(outcomeLine(outcome)) }
+    for outcome in report.outcomes { print(outcomeLine(outcome, knownSecrets: knownSecrets)) }
     print("")
     let metrics = report.totalMetrics
     var parts: [String] = [report.verdict.localizedName]
@@ -285,22 +343,29 @@ func printReport(_ report: EndpointReport, json: Bool) {
 // MARK: - Commands
 
 let options = Options(arguments)
-let command = arguments.first(where: { !$0.hasPrefix("--") }) ?? "help"
 pinEnglishOutput()
 
-// `--help` has to win over every command: `llmprobe import --help` used to fall
-// through to the import itself and write endpoints into the real state file,
-// because `Options` only collects flags and the command lookup skips them.
-if command != "help", options.has("help") || options.has("h") || arguments.contains("-h") {
+let command: String
+if let first = options.positional.first {
+    command = first
+} else if options.has("version") || options.has("v") {
+    command = "version"
+} else {
+    command = "help"
+}
+
+if command != "help", options.has("help") || options.has("h") {
     printUsage()
     exit(0)
 }
 
 switch command {
-case "help", "-h", "--help":
+case "help":
+    validate(options, command: "help", flags: ["help", "h"])
     printUsage()
 
-case "version", "--version":
+case "version":
+    validate(options, command: "version", flags: ["version", "v"])
     print("LLMProbe \(LLMProbeVersion.short)")
 
 case "list-sources":
@@ -313,8 +378,6 @@ case "list-sources":
 
 case "selftest":
     validate(options, command: "selftest", flags: ["json"])
-    // Verifies the offline half of the engine (parsing, redaction, budgeting,
-    // error classification). No network, no credentials, nothing leaves the Mac.
     let report = SelfTest.run()
     if options.has("json") {
         let failures = report.failures.map { ["check": $0.check, "detail": $0.detail] }
@@ -339,9 +402,10 @@ case "discover":
         includeLocalServers: !options.has("no-local"),
         includeEnvironment: !options.has("no-env")
     )
+    let secrets = secretsFor(result.endpoints)
     if options.has("json") {
         print(jsonString([
-            "endpoints": result.endpoints.map(endpointJSON),
+            "endpoints": result.endpoints.map { endpointJSON($0, knownSecrets: secrets) },
             "sources": result.sources.map { source in
                 [
                     "id": source.id,
@@ -349,10 +413,10 @@ case "discover":
                     "path": source.abbreviatedPath,
                     "status": source.status.rawValue,
                     "endpoints": source.endpointCount,
-                    "message": source.message ?? "",
+                    "message": Redactor.scrub(source.message ?? "", knownSecrets: secrets),
                 ] as [String: Any]
             },
-        ]))
+        ], knownSecrets: secrets))
         break
     }
 
@@ -362,10 +426,11 @@ case "discover":
     for source in result.sources {
         let status = source.status.localizedName
         let path = source.abbreviatedPath
-        var line = "  \(source.name.padding(toLength: 22, withPad: " ", startingAt: 0))\(status.padding(toLength: 14, withPad: " ", startingAt: 0))\(source.endpointCount) " + L10n.pick(zh: "个端点", en: "endpoint(s)")
-        if source.status == .notFound { line += "   \(path)" } else { line += "   \(path)" }
+        let line = "  \(source.name.padding(toLength: 22, withPad: " ", startingAt: 0))\(status.padding(toLength: 14, withPad: " ", startingAt: 0))\(source.endpointCount) " + L10n.pick(zh: "个端点", en: "endpoint(s)") + "   \(path)"
         print(line)
-        if let message = source.message, source.status != .notFound { print("      \(message)") }
+        if let message = source.message, source.status != .notFound {
+            print("      \(Redactor.scrub(message, knownSecrets: secrets))")
+        }
     }
 
     print("")
@@ -377,7 +442,7 @@ case "discover":
         let provider = endpoint.provider.localizedName.padding(toLength: 17, withPad: " ", startingAt: 0)
         let wire = endpoint.wireAPI.localizedShortName.padding(toLength: 12, withPad: " ", startingAt: 0)
         let model = String(endpoint.model.prefix(32)).padding(toLength: 35, withPad: " ", startingAt: 0)
-        print("  \(String(format: "%-3d", index)) \(provider)\(wire)\(model)\(endpoint.baseURL)")
+        print("  \(String(format: "%-3d", index)) \(provider)\(wire)\(model)\(Redactor.scrubURL(endpoint.baseURL, knownSecrets: secrets))")
     }
     print("")
     print(L10n.pick(zh: "运行 `llmprobe probe --index <n> --plan quick` 测试其中一个。", en: "Run `llmprobe probe --index <n> --plan quick` to test one."))
@@ -385,13 +450,15 @@ case "discover":
 
 case "import":
     validate(options, command: "import", flags: ["no-local", "no-env"])
-    // Persists everything discovery finds into the same state file the app uses,
-    // so the GUI opens with the machine's real configuration already loaded.
     let result = await ConfigDiscovery.scan(
         includeLocalServers: !options.has("no-local"),
         includeEnvironment: !options.has("no-env")
     )
-    var state = EndpointStoreFile.load()
+    let loaded = EndpointStoreFile.loadWithStatus()
+    if let err = loaded.errorMessage {
+        FileHandle.standardError.write(Data(("Warning: \(err)\n").utf8))
+    }
+    var state = loaded.state
     var byKey: [String: Int] = [:]
     for (index, endpoint) in state.endpoints.enumerated() { byKey[endpoint.dedupeKey] = index }
     var added = 0
@@ -411,27 +478,39 @@ case "probe":
     validate(
         options,
         command: "probe",
-        flags: ["json", "save", "all", "context-search"],
+        flags: ["json", "save", "all", "context-search", "no-local", "no-env"],
         values: ["url", "model", "wire", "key", "key-env", "plan", "index", "samples", "timeout", "context-upper", "name", "id"]
     )
     let selectedPlan = plan(from: options)
-    var state = EndpointStoreFile.load()
+    let loaded = EndpointStoreFile.loadWithStatus()
+    if let err = loaded.errorMessage {
+        FileHandle.standardError.write(Data(("Warning: \(err)\n").utf8))
+    }
+    var state = loaded.state
     var targets: [ProbeEndpoint] = []
 
     if let url = options.value("url") {
         guard let model = options.value("model"), !model.isEmpty else { fail("--url requires --model") }
+        guard let parsedURL = URL(string: url),
+              let scheme = parsedURL.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              parsedURL.host?.isEmpty == false else {
+            fail("Invalid --url '\(url)'. Expected a full http(s) URL.")
+        }
         let provider = ProviderInference.kind(from: url, baseURL: url)
         let resolvedWire = wireAPI(from: options.value("wire")) ?? ProviderInference.wireAPI(hint: nil, provider: provider, baseURL: url)
         var secret: SecretSource = .none
-        if let envName = options.value("key-env") { secret = .environment(envName) }
-        else if let key = options.value("key") { secret = .inline(key) }
-        var auth = AuthConfig(style: .bearer, secret: secret)
-        if resolvedWire == .anthropicMessages {
-            auth.style = .header
-            auth.headerName = "x-api-key"
-        } else if resolvedWire == .googleGemini {
-            auth.style = .header
-            auth.headerName = "x-goog-api-key"
+        if let envName = options.value("key-env"), !envName.isEmpty { secret = .environment(envName) }
+        else if let key = options.value("key"), !key.isEmpty { secret = .inline(key) }
+        var auth = AuthConfig(style: secret.isNone ? .none : .bearer, secret: secret)
+        if !secret.isNone {
+            if resolvedWire == .anthropicMessages {
+                auth.style = .header
+                auth.headerName = "x-api-key"
+            } else if resolvedWire == .googleGemini {
+                auth.style = .header
+                auth.headerName = "x-goog-api-key"
+            }
         }
         targets = [ProbeEndpoint(
             name: options.value("name") ?? "\(provider.displayName) · \(model)",
@@ -440,16 +519,27 @@ case "probe":
             baseURL: url,
             model: model,
             auth: auth,
-            tags: [L10n.pick(zh: "CLI 导入", en: "CLI import")]
+            tags: ["CLI import"]
         )]
     } else {
-        let discovery = await ConfigDiscovery.scan()
+        let discovery = await ConfigDiscovery.scan(
+            includeLocalServers: !options.has("no-local"),
+            includeEnvironment: !options.has("no-env")
+        )
         if options.has("all") {
             targets = discovery.endpoints
+            if targets.isEmpty {
+                if options.has("json") {
+                    print(jsonString(["verdict": "unknown", "count": 0, "reports": []]))
+                    exit(2)
+                }
+                fail("No endpoints discovered to probe.")
+            }
         } else if let index = options.int("index") {
             guard index >= 0, index < discovery.endpoints.count else { fail("Index \(index) is out of range (0..<\(discovery.endpoints.count))") }
             targets = [discovery.endpoints[index]]
-        } else if let id = options.value("id"), let uuid = UUID(uuidString: id) {
+        } else if let id = options.value("id") {
+            guard let uuid = UUID(uuidString: id) else { fail("Invalid UUID for --id: '\(id)'") }
             guard let match = discovery.endpoints.first(where: { $0.id == uuid }) ?? state.endpoints.first(where: { $0.id == uuid }) else {
                 fail("No endpoint with id \(id)")
             }
@@ -459,9 +549,8 @@ case "probe":
         }
     }
 
-    // `--all --json` has to stay parseable, so every report is collected and
-    // printed as a single document instead of one JSON object per endpoint.
     let json = options.has("json")
+    let allSecrets = secretsFor(targets)
     var collected: [EndpointReport] = []
     var worst = HealthVerdict.healthy
     for target in targets {
@@ -470,13 +559,17 @@ case "probe":
         if json && targets.count > 1 {
             collected.append(report)
         } else {
-            printReport(report, json: json)
+            printReport(report, json: json, knownSecrets: allSecrets)
         }
         state.cache.store(report)
-        // Keep the worst verdict so a batch exit code still means something.
         if severity(report.verdict) > severity(worst) { worst = report.verdict }
         if options.has("save") {
-            if !state.endpoints.contains(where: { $0.dedupeKey == target.dedupeKey }) {
+            if let existingIdx = state.endpoints.firstIndex(where: { $0.dedupeKey == target.dedupeKey }) {
+                var updated = target
+                updated.id = state.endpoints[existingIdx].id
+                updated.createdAt = state.endpoints[existingIdx].createdAt
+                state.endpoints[existingIdx] = updated
+            } else {
                 state.endpoints.append(target)
             }
         }
@@ -485,18 +578,19 @@ case "probe":
         let payload: [String: Any] = [
             "verdict": worst.rawValue,
             "count": collected.count,
-            "reports": collected.map { reportJSON($0) },
+            "reports": collected.map { reportJSON($0, knownSecrets: allSecrets) },
         ]
-        print(jsonString(payload))
+        print(jsonString(payload, knownSecrets: allSecrets))
     }
     if options.has("save") {
         state.lastDiscovery = Date()
-        _ = EndpointStoreFile.save(state)
+        if !EndpointStoreFile.save(state) {
+            FileHandle.standardError.write(Data("Warning: failed to write state file.\n".utf8))
+        }
     }
     switch worst {
     case .healthy: exit(0)
-    case .degraded, .unhealthy: exit(1)
-    case .unknown: exit(1)
+    case .degraded, .unhealthy, .unknown: exit(1)
     }
 
 default:
